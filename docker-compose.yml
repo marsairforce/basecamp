@@ -1,0 +1,48 @@
+# docker compose up --build  ->  http://localhost:8083
+# First run seeds skills/words + demo accounts (standalone mode).
+# After that the DB volume is the working store; seed files are
+# never reloaded over live data except by deliberate Reload.
+services:
+  api:
+    build: { context: ., target: api }
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:///app/db/basecamp.db?mode=rwc}
+      DATA_DIR: /app/data
+      # standalone (default: kiosk + seeded demo logins) or janus.
+      # JANUS_ISSUER_URL is the public issuer browsers see and must
+      # match Janus ISSUER_URL exactly. JANUS_INTERNAL_URL is the
+      # server-to-server base when the public issuer is not
+      # reachable from inside the container (localhost in here is
+      # the container itself; use http://host.docker.internal:8085
+      # for a Janus published on the host).
+      AUTH_MODE: ${AUTH_MODE:-standalone}
+      JANUS_ISSUER_URL: ${JANUS_ISSUER_URL:-}
+      JANUS_INTERNAL_URL: ${JANUS_INTERNAL_URL:-}
+      JANUS_CLIENT_ID: ${JANUS_CLIENT_ID:-basecamp}
+      JANUS_CLIENT_SECRET: ${JANUS_CLIENT_SECRET:-}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8083}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+    extra_hosts:
+      - "host.docker.internal:${BASECAMP_GATEWAY:-172.23.0.1}"
+    volumes:
+      - db:/app/db
+      - data:/app/data
+    restart: unless-stopped
+
+  web:
+    build: { context: ., target: web }
+    ports:
+      - "${WEB_PORT:-8083}:80"
+    depends_on: [api]
+    restart: unless-stopped
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${BASECAMP_SUBNET:-172.23.0.0/24}
+          gateway: ${BASECAMP_GATEWAY:-172.23.0.1}
+
+volumes:
+  db:
+  data:
