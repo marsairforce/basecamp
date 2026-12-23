@@ -1,0 +1,29 @@
+slug,name,subject,strand,grade,expectation,template,params_json,prereqs
+count-to-20,Counting to 20,mathematics,B. Number,1,B1 Number sense,choice,"{""op"":""count"",""max"":20}",
+number-bonds-10,Number bonds to 10,mathematics,B. Number,1,B2 Operations,entry-number,"{""op"":""bond"",""total"":10}",count-to-20
+number-bonds-20,Number bonds to 20,mathematics,B. Number,2,B2 Operations,entry-number,"{""op"":""bond"",""total"":20}",number-bonds-10
+add-within-20,Adding within 20,mathematics,B. Number,2,B2 Operations,choice,"{""op"":""add"",""max"":20}",number-bonds-10
+subtract-within-20,Subtracting within 20,mathematics,B. Number,2,B2 Operations,entry-number,"{""op"":""sub"",""max"":20}",number-bonds-20
+compare-numbers,Which number is bigger?,mathematics,B. Number,2,B1 Number sense,choice,"{""op"":""compare"",""max"":100}",count-to-20
+place-value-100,Tens and ones,mathematics,B. Number,2,B1 Number sense,choice,"{""op"":""place"",""max"":99}",count-to-20
+number-line-100,Number line to 100,mathematics,B. Number,2,B1 Number sense,number-line,"{""min"":0,""max"":100,""step"":5}",count-to-20
+skip-count,Skip counting,mathematics,B. Number,2,B1 Number sense,entry-number,"{""op"":""skip""}",count-to-20
+add-2digit,Adding two-digit numbers,mathematics,B. Number,3,B2 Operations,entry-number,"{""op"":""add2""}",place-value-100|add-within-20
+subtract-2digit,Subtracting two-digit numbers,mathematics,B. Number,3,B2 Operations,entry-number,"{""op"":""sub2""}",place-value-100|subtract-within-20
+round-10,Rounding to the nearest ten,mathematics,B. Number,3,B1 Number sense,choice,"{""op"":""round10""}",place-value-100|number-line-100
+multiply-2-5-10,Times tables 2 5 and 10,mathematics,B. Number,3,B2 Operations,choice,"{""op"":""mul"",""tables"":[2,5,10]}",skip-count
+multiply-10x10,Times tables to 10 x 10,mathematics,B. Number,4,B2 Operations,entry-number,"{""op"":""mul"",""tables"":[3,4,6,7,8,9]}",multiply-2-5-10
+divide-facts,Division facts,mathematics,B. Number,4,B2 Operations,entry-number,"{""op"":""div""}",multiply-10x10
+fractions-parts,Half quarter and parts of a whole,mathematics,B. Number,3,B1 Number sense,choice,"{""op"":""fraction""}",compare-numbers
+money-coins,Coins and amounts,mathematics,F. Financial Literacy,3,F1 Money concepts,choice,"{""op"":""money""}",skip-count|add-within-20
+number-line-1000,Number line to 1000,mathematics,B. Number,4,B1 Number sense,number-line,"{""min"":0,""max"":1000,""step"":50}",number-line-100|place-value-100
+sight-words-1,Sight words set 1,language,B. Foundations of Language,1,B2 Language foundations for reading,entry-word,"{""level"":1}",
+sight-words-2,Sight words set 2,language,B. Foundations of Language,2,B2 Language foundations for reading,entry-word,"{""level"":2}",sight-words-1
+sight-words-3,Sight words set 3,language,B. Foundations of Language,3,B2 Language foundations for reading,entry-word,"{""level"":3}",sight-words-2
+word-choice-1,Pick the right word,language,B. Foundations of Language,2,B2 Language foundations for reading,choice,"{""op"":""word-choice"",""level"":1}",sight-words-1
+initial-sounds,First sounds,language,B. Foundations of Language,1,B2 Language foundations for reading,choice,"{""op"":""initial""}",
+rhyme-match,Rhyming words,language,B. Foundations of Language,1,B2 Language foundations for reading,match,"{""op"":""rhyme""}",initial-sounds
+opposites-match,Opposite words,language,B. Foundations of Language,2,B3 Vocabulary,match,"{""op"":""opposites""}",sight-words-1
+vocab-match,Word meanings,language,B. Foundations of Language,3,B3 Vocabulary,match,"{""op"":""vocab""}",sight-words-2
+sentence-blank,Finish the sentence,language,B. Foundations of Language,3,B2 Language foundations for reading,choice,"{""op"":""sentence""}",word-choice-1
+plural-words,One and many (plurals),language,B. Foundations of Language,2,B2 Conventions,choice,"{""op"":""plural""}",sight-words-1
