@@ -45,6 +45,7 @@
 	let rewards = $state<any[]>([]);
 	let rewardForm = $state<any>({ id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 });
 	let newStudent = $state({ display_name: '', avatar: '🦊', pin: '', janus_sub: '' });
+	let unlinked = $state<any[]>([]);
 	let recommendSkill = $state('');
 	let resetPin = $state('');
 
@@ -55,11 +56,49 @@
 	let newWord = $state({ word: '', level: 1, kind: 'sight', hint: '' });
 	let adminData = $state<any>(null);
 
+	// settings (site admin): left tabs, hash deep-links
+	// (#settings/profiles, #settings/database)
+	let settingsTab = $state('profiles');
+
+	// database backend wizard (mirrors Bandscope's Settings panel):
+	// test + migrate, then show the env lines to copy; the app
+	// never writes .env. Sessions do not migrate; student PINs do.
+	let backendStatus = $state<any>(null);
+	let backendBusy = $state('');
+	let backendError = $state('');
+	let backendTestResult = $state<any>(null);
+	let backendResult = $state<any>(null);
+	let backendReveal = $state(false);
+	let backendCopied = $state(false);
+	let backendForm = $state({
+		kind: 'postgres' as 'postgres' | 'sqlite',
+		host: 'host.docker.internal',
+		port: 5432,
+		database: 'app_dev',
+		// Dedicated schema inside the database, for shared-database
+		// deployments (e.g. database app_dev, schema basecamp).
+		// Basecamp only ever inspects/wipes inside this schema.
+		// Blank = public.
+		schema: 'basecamp',
+		username: 'basecamp',
+		password: '',
+		sqlite_path: '/app/db/basecamp.db'
+	});
+	let backendWipe = $state(false);
+	let backendConfirm = $state('');
+
 	const item = $derived(playing?.items?.[idx]);
 
 	onMount(async () => {
 		await refreshMe();
 		route();
+		window.addEventListener('hashchange', () => {
+			// Deep link into Settings, e.g. #settings/database.
+			if (location.hash.startsWith('#settings') && hasRole('site_admin')
+				&& auth.me?.user?.auth_method !== 'pin') {
+				loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+			}
+		});
 		try {
 			const p = await api('/api/profiles/picker');
 			picker = p.profiles;
@@ -75,9 +114,48 @@
 		else if (hasRole('parent')) loadParent();
 		else if (hasRole('teacher')) loadTeacher();
 		else if (hasRole('content_admin')) loadContent();
-		else if (hasRole('site_admin')) loadAdmin();
+		else if (hasRole('site_admin')) {
+			// Honour a #settings/... deep link on first load.
+			loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+		}
 		else if (hasRole('student')) loadStudent();
 		else view = 'home';
+	}
+
+	// Multi-role view switcher: every view the roles allow
+	// (site_admin reaches all surfaces, as in the middleware).
+	// A PIN session never gets a switcher — student only.
+	const switcherViews = $derived.by(() => {
+		if (!auth.me?.user || !auth.me.has_access) return [];
+		if (auth.me.user.auth_method === 'pin') return [];
+		const site = hasRole('site_admin');
+		const views: { id: string; label: string }[] = [];
+		if (site || hasRole('student')) views.push({ id: 'student', label: '🧒 Student' });
+		if (site || hasRole('parent')) views.push({ id: 'parent', label: '👨‍👩‍👧 Parent' });
+		if (site || hasRole('teacher')) views.push({ id: 'teacher', label: '🍎 Teacher' });
+		if (site || hasRole('content_admin')) views.push({ id: 'content', label: '✏️ Content' });
+		if (site) views.push({ id: 'settings', label: '🛠️ Settings' });
+		return views.length > 1 ? views : [];
+	});
+	function switchView(id: string) {
+		if (id === 'student') loadStudent();
+		else if (id === 'parent') loadParent();
+		else if (id === 'teacher') loadTeacher();
+		else if (id === 'content') loadContent();
+		else if (id === 'settings') loadSettings('profiles');
+	}
+	async function loadUnlinked(role: 'parent' | 'teacher') {
+		if (auth.me?.mode !== 'janus') { unlinked = []; return; }
+		try {
+			const r = await api(`/api/${role}/unlinked-students`);
+			unlinked = r.students;
+		} catch { unlinked = []; }
+	}
+	function pickUnlinked(sub: string) {
+		const u = unlinked.find((x) => x.sub === sub);
+		if (!u) return;
+		newStudent.janus_sub = u.sub;
+		if (!newStudent.display_name) newStudent.display_name = u.display_name || u.username || '';
 	}
 
 	async function guard(fn: () => Promise<void>) {
@@ -232,6 +310,7 @@
 				selectedChild = parentData.children[0].id;
 			}
 			await loadRewards();
+			await loadUnlinked('parent');
 			view = 'parent';
 		});
 	}
@@ -274,13 +353,13 @@
 		await guard(async () => {
 			await post(`/api/${role}/students`, newStudent);
 			newStudent = { display_name: '', avatar: '🦊', pin: '', janus_sub: '' };
-			notice = 'Student created. They can log in with their PIN on this device.';
+			notice = 'Student saved. They can log in with their PIN on this device (it is now remembered here).';
 			if (role === 'parent') await loadParent(); else await loadTeacher();
 		});
 	}
-	async function doResetPin() {
+	async function doResetPin(role: 'parent' | 'teacher' = 'parent') {
 		await guard(async () => {
-			await post('/api/parent/reset-pin', { student_id: selectedChild, pin: resetPin });
+			await post(`/api/${role}/reset-pin`, { student_id: selectedChild, pin: resetPin });
 			resetPin = '';
 			notice = 'PIN reset; old PIN sessions were signed out.';
 		});
@@ -301,6 +380,7 @@
 			if (teacherData.students.length && !selectedChild) {
 				selectedChild = teacherData.students[0].id;
 			}
+			await loadUnlinked('teacher');
 			view = 'teacher';
 		});
 	}
@@ -324,11 +404,71 @@
 			notice = 'Skill saved to the user layer.';
 		});
 	}
-	async function loadAdmin() {
+	async function loadSettings(tab: string) {
+		settingsTab = tab;
 		await guard(async () => {
 			adminData = await api('/api/admin/profiles');
-			view = 'admin';
+			view = 'settings';
+			if (tab === 'database') await refreshBackendStatus();
 		});
+	}
+	async function openSettingsTab(tab: string) {
+		settingsTab = tab;
+		// Hash deep-link, without a page reload; the hashchange
+		// listener above lands on the same tab, so this is safe.
+		location.hash = `settings/${tab}`;
+		if (tab === 'database') await refreshBackendStatus();
+	}
+	async function refreshBackendStatus() {
+		try {
+			backendStatus = await api('/api/settings/backend');
+		} catch {
+			backendStatus = null;
+		}
+	}
+	async function backendTestConnect() {
+		backendError = '';
+		backendTestResult = null;
+		backendResult = null;
+		backendBusy = 'test';
+		try {
+			backendTestResult = await post('/api/settings/backend/test', {
+				target: { ...backendForm, port: Number(backendForm.port) }
+			});
+		} catch (e: any) {
+			backendError = e.message;
+		} finally {
+			backendBusy = '';
+		}
+	}
+	async function backendRunMigrate() {
+		backendError = '';
+		backendTestResult = null;
+		backendResult = null;
+		backendReveal = false;
+		backendCopied = false;
+		backendBusy = 'migrate';
+		try {
+			backendResult = await post('/api/settings/backend/migrate', {
+				target: { ...backendForm, port: Number(backendForm.port) },
+				wipe: backendWipe,
+				confirm: backendConfirm
+			});
+			// Target credentials have done their job; don't keep
+			// them sitting in the form.
+			backendForm.password = '';
+			backendConfirm = '';
+			await refreshBackendStatus();
+		} catch (e: any) {
+			backendError = e.message;
+		} finally {
+			backendBusy = '';
+		}
+	}
+	async function backendCopyEnv() {
+		if (!backendResult) return;
+		await navigator.clipboard.writeText(backendResult.env_assignment);
+		backendCopied = true;
 	}
 
 	const child = $derived(
@@ -339,6 +479,15 @@
 
 {#if error}<p class="error panel">{error}</p>{/if}
 {#if notice}<p class="good panel">{notice}</p>{/if}
+
+{#if switcherViews.length && view !== 'player' && view !== 'home' && view !== 'noaccess'}
+	<nav class="row view-switcher" aria-label="Switch view">
+		{#each switcherViews as v}
+			<button class:active={view === v.id || (v.id === 'student' && view === 'store')}
+				onclick={() => switchView(v.id)}>{v.label}</button>
+		{/each}
+	</nav>
+{/if}
 
 {#if view === 'noaccess'}
 	<div class="panel">
@@ -696,7 +845,7 @@
 				<h3>Reset PIN</h3>
 				<div class="row">
 					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
-					<button onclick={doResetPin}>Reset</button>
+					<button onclick={() => doResetPin('parent')}>Reset</button>
 				</div>
 			</div>
 			<div class="panel">
@@ -734,7 +883,16 @@
 			<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
 			<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
 			{#if auth.me?.mode === 'janus'}
-				<input placeholder="Janus sub (grant student role there first)" bind:value={newStudent.janus_sub} />
+				{#if unlinked.length}
+					<select aria-label="Janus student waiting to be linked"
+						onchange={(e) => pickUnlinked(e.currentTarget.value)}>
+						<option value="">Pick a Janus student…</option>
+						{#each unlinked as u}
+							<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+						{/each}
+					</select>
+				{/if}
+				<input placeholder="…or Janus sub (grant student role there first)" bind:value={newStudent.janus_sub} />
 			{/if}
 			<button class="primary" onclick={() => addStudent('parent')}>Create</button>
 		</div>
@@ -776,6 +934,11 @@
 					{/each}
 				</tbody>
 			</table>
+			<h3>Reset PIN</h3>
+			<div class="row">
+				<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
+				<button onclick={() => doResetPin('teacher')}>Reset</button>
+			</div>
 			<h3>Assign a set</h3>
 			<div class="row">
 				<select bind:value={recommendSkill}>
@@ -792,9 +955,19 @@
 		<h2>Add a student</h2>
 		<div class="row">
 			<input placeholder="Name" bind:value={newStudent.display_name} />
+			<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
 			<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
 			{#if auth.me?.mode === 'janus'}
-				<input placeholder="Janus sub" bind:value={newStudent.janus_sub} />
+				{#if unlinked.length}
+					<select aria-label="Janus student waiting to be linked"
+						onchange={(e) => pickUnlinked(e.currentTarget.value)}>
+						<option value="">Pick a Janus student…</option>
+						{#each unlinked as u}
+							<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+						{/each}
+					</select>
+				{/if}
+				<input placeholder="…or Janus sub" bind:value={newStudent.janus_sub} />
 			{/if}
 			<button class="primary" onclick={() => addStudent('teacher')}>Create</button>
 		</div>
@@ -856,27 +1029,190 @@
 	</div>
 	<p class="muted">{contentWords.slice(0, 60).map((w) => w.word).join(', ')}…</p>
 
-{:else if view === 'admin' && adminData}
-	<h1>🛠️ Site admin</h1>
+{:else if view === 'settings' && adminData}
+	<h1>🛠️ Settings</h1>
 	<p class="muted">Mode: {adminData.mode} · roles: {adminData.roles.join(', ')}</p>
-	<table>
-		<thead><tr><th>Profile</th><th>Kind</th><th>Janus sub</th><th>Enabled</th><th></th></tr></thead>
-		<tbody>
-			{#each adminData.profiles as p}
-				<tr>
-					<td>{p.display_name}</td><td>{p.kind}</td><td>{p.janus_sub}</td>
-					<td>{p.enabled ? 'yes' : 'no'}</td>
-					<td><button onclick={async () => { await guard(async () => {
-						await post(`/api/admin/profiles/${p.id}`, { enabled: !p.enabled });
-						await loadAdmin();
-					}); }}>{p.enabled ? 'Disable' : 'Enable'}</button></td>
-				</tr>
-			{/each}
-		</tbody>
-	</table>
+	<div class="settings-layout">
+		<div class="settings-nav" role="tablist" aria-label="Settings sections">
+			<button role="tab" id="settings-tab-profiles"
+				aria-selected={settingsTab === 'profiles'}
+				class:active={settingsTab === 'profiles'}
+				onclick={() => openSettingsTab('profiles')}>Profiles</button>
+			<button role="tab" id="settings-tab-database"
+				aria-selected={settingsTab === 'database'}
+				class:active={settingsTab === 'database'}
+				onclick={() => openSettingsTab('database')}>Database backend</button>
+		</div>
+		<div class="settings-content">
+			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-profiles"
+				hidden={settingsTab !== 'profiles'}>
+				<h2>Profiles</h2>
+				<table>
+					<thead><tr><th>Profile</th><th>Kind</th><th>Janus sub</th><th>Enabled</th><th></th></tr></thead>
+					<tbody>
+						{#each adminData.profiles as p}
+							<tr>
+								<td>{p.display_name}</td><td>{p.kind}</td><td>{p.janus_sub}</td>
+								<td>{p.enabled ? 'yes' : 'no'}</td>
+								<td><button onclick={async () => { await guard(async () => {
+									await post(`/api/admin/profiles/${p.id}`, { enabled: !p.enabled });
+									adminData = await api('/api/admin/profiles');
+								}); }}>{p.enabled ? 'Disable' : 'Enable'}</button></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+
+			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-database"
+				hidden={settingsTab !== 'database'}>
+				<h2>Database backend</h2>
+				<p class="muted small">
+					Move Basecamp's data to a different database — typically from the SQLite
+					starting point to your own PostgreSQL. The wizard tests and migrates, then
+					tells you what to update; Basecamp never writes <span class="mono">.env</span>
+					(in Kubernetes that value is a Helm secret). Sessions do not migrate:
+					everyone logs in again on the new backend. Student PINs do migrate (they
+					live on profiles), so PIN login keeps working. Seed and
+					<span class="mono">*-user.csv</span> overlay files are untouched, and Reload
+					seed data keeps working after the switch. CLI twin:
+					<span class="mono">basecamp test-db / migrate-db</span>.
+				</p>
+				{#if backendStatus}
+					<p>
+						<strong>Current backend:</strong>
+						<span class="mono">{backendStatus.current.display}</span>
+						{#if backendStatus.maintenance}<span class="badge">maintenance mode</span>{/if}
+					</p>
+				{/if}
+				{#if backendError}<p class="error">{backendError}</p>{/if}
+				{#if backendTestResult}
+					<p class="good">Connection OK: <span class="mono">{backendTestResult.target}</span></p>
+					{#if backendTestResult.tables?.length}
+						<p class="muted small">Existing tables in target:
+							<span class="mono">{backendTestResult.tables.join(', ')}</span></p>
+					{/if}
+					{#each backendTestResult.warnings ?? [] as w}
+						<p class="warn small">⚠️ {w}</p>
+					{/each}
+				{/if}
+				<form class="edit-form" onsubmit={(e) => { e.preventDefault(); backendRunMigrate(); }}>
+					<label>
+						Database type
+						<select bind:value={backendForm.kind}>
+							<option value="postgres">PostgreSQL (your own server)</option>
+							<option value="sqlite">SQLite file</option>
+						</select>
+					</label>
+					{#if backendForm.kind === 'postgres'}
+						<label>Host <input bind:value={backendForm.host} autocomplete="off" /></label>
+						<label>Port <input type="number" bind:value={backendForm.port} /></label>
+						<label>Database name <input bind:value={backendForm.database} autocomplete="off" /></label>
+						<label>
+							Schema (inside the database; blank = public)
+							<input bind:value={backendForm.schema} autocomplete="off" />
+						</label>
+						<label>Username <input bind:value={backendForm.username} autocomplete="off" /></label>
+						<label>
+							Password
+							<input type="password" bind:value={backendForm.password} autocomplete="new-password" />
+						</label>
+						<div class="muted small wide">
+							<p><strong>Prerequisites on the Postgres server</strong> (the wizard
+							cannot do these for you):</p>
+							<ul>
+								<li>The database and user must already exist.</li>
+								<li>Least privilege: have a Postgres admin pre-create the schema
+									owned by the app user
+									(<span class="mono">CREATE SCHEMA basecamp AUTHORIZATION basecamp;</span>)
+									— then the app user needs only CONNECT on the database plus
+									ownership of its schema, nothing more, and Basecamp only ever
+									touches tables inside it, safe in a shared database like
+									<span class="mono">app_dev</span>. (If the schema is missing,
+									Migrate can create it only when the app user also has CREATE
+									on the database; Test connect tells you which case you are in.)</li>
+								<li><span class="mono">pg_hba.conf</span> must allow the app user
+									from the address the container arrives from, and Postgres
+									<span class="mono">listen_addresses</span> must include that
+									interface.</li>
+								<li>From inside Docker, <span class="mono">host.docker.internal</span>
+									reaches PostgreSQL running on the host; the host firewall must
+									allow the compose bridge subnet
+									<span class="mono">172.23.0.0/24</span> to reach port 5432.</li>
+							</ul>
+						</div>
+					{:else}
+						<label class="wide">
+							SQLite file path (inside the container / on the server)
+							<input bind:value={backendForm.sqlite_path} autocomplete="off" />
+						</label>
+						<p class="muted small wide">Test connect may create this file empty —
+							it is the file you just named. Nothing else is written until Migrate.</p>
+					{/if}
+					<label class="wide">
+						<span>
+							<input type="checkbox" bind:checked={backendWipe} style="width:auto" />
+							Wipe the target first if it is non-empty (destroys its data)
+						</span>
+					</label>
+					{#if backendWipe}
+						<label>
+							Type WIPE to confirm
+							<input bind:value={backendConfirm} autocomplete="off" placeholder="WIPE" />
+						</label>
+					{/if}
+					<div class="wide row">
+						<button type="button" disabled={backendBusy !== ''} onclick={backendTestConnect}>
+							{backendBusy === 'test' ? 'Testing…' : 'Test connect'}
+						</button>
+						<button class="primary" type="submit"
+							disabled={backendBusy !== '' || (backendWipe && backendConfirm.trim() !== 'WIPE')}>
+							{backendBusy === 'migrate' ? 'Migrating… (writes paused)' : 'Migrate'}
+						</button>
+					</div>
+					<p class="muted small wide">
+						Migration pauses writes (maintenance mode, 503) while it copies, verifies
+						row counts, and leaves the old database untouched as a fallback. A
+						non-empty target is refused unless you confirm the wipe above. Target
+						credentials are used for this request only — never stored, never logged.
+					</p>
+				</form>
+				{#if backendResult}
+					<h3>Database migration complete</h3>
+					<p>Copied to <span class="mono">{backendResult.target}</span>:</p>
+					<table>
+						<thead><tr><th>Table</th><th>Rows</th></tr></thead>
+						<tbody>
+							{#each backendResult.counts as c (c.table)}
+								<tr><td class="mono">{c.table}</td><td>{c.rows}</td></tr>
+							{/each}
+						</tbody>
+					</table>
+					<p>Please update your environment to:</p>
+					<pre class="secret">{backendReveal
+							? backendResult.env_assignment
+							: backendResult.env_assignment_masked}</pre>
+					<div class="row">
+						<button type="button" onclick={() => (backendReveal = !backendReveal)}>
+							{backendReveal ? 'Hide' : 'Reveal'}
+						</button>
+						<button type="button" onclick={backendCopyEnv}>
+							{backendCopied ? 'Copied ✓' : 'Copy'}
+						</button>
+					</div>
+					<ul class="muted small">
+						{#each backendResult.warnings as w}
+							<li>{w}</li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
+		</div>
+	</div>
 {/if}
 
 <style>
+	.view-switcher { margin-bottom: 1rem; }
 	.player { max-width: 760px; margin: 0 auto; }
 	.prompt { font-size: 1.7rem; font-weight: 650; white-space: pre-wrap; margin: 1.2rem 0; }
 	.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; }
@@ -892,4 +1228,47 @@
 	.match button.paired { border-color: var(--good); }
 	.coins { font-size: 1.4rem; font-weight: 750; color: var(--accent); }
 	label { display: grid; gap: 0.3rem; margin: 0.5rem 0; }
+	/* Settings: left-tab panel, fleet style (Janus profile shape). */
+	.settings-layout {
+		display: grid; grid-template-columns: 200px minmax(0, 1fr);
+		gap: 1.25rem; align-items: start;
+	}
+	.settings-nav {
+		display: flex; flex-direction: column; gap: 0.35rem;
+		position: sticky; top: 1rem;
+	}
+	.settings-nav button { text-align: left; }
+	.settings-nav button.active {
+		background: var(--accent-dark); border-color: var(--accent);
+		color: #fde68a; font-weight: 600;
+	}
+	.settings-content { min-width: 0; }
+	.settings-content [hidden] { display: none; }
+	@media (max-width: 820px) {
+		.settings-layout { grid-template-columns: minmax(0, 1fr); }
+		.settings-nav { flex-direction: row; overflow-x: auto; position: static; }
+		.settings-nav button { white-space: nowrap; }
+	}
+	.small { font-size: 0.88rem; }
+	.mono { font-family: var(--mono); font-size: 0.92em; word-break: break-all; }
+	.badge {
+		border: 1px solid #92400e; color: #fbbf24; border-radius: 999px;
+		padding: 0.1rem 0.55rem; font-size: 0.82rem; margin-left: 0.5rem;
+	}
+	.warn { color: #fbbf24; }
+	.edit-form {
+		display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+		gap: 0.8rem; margin-bottom: 1rem;
+	}
+	.edit-form label {
+		display: flex; flex-direction: column; gap: 0.3rem;
+		font-size: 0.92rem; color: var(--muted);
+	}
+	.edit-form .wide { grid-column: 1 / -1; }
+	.secret {
+		white-space: pre-wrap; word-break: break-all;
+		border: 1px solid var(--border); border-radius: 8px;
+		padding: 0.6rem 0.8rem; background: var(--panel-2);
+		font-family: var(--mono); font-size: 0.9rem;
+	}
 </style>

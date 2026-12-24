@@ -11,6 +11,13 @@
 
 	onMount(refreshMe);
 
+	function closeMenus(e: MouseEvent) {
+		if (!(e.target as HTMLElement).closest('.user-menu')) menuOpen = false;
+	}
+	function onKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape') { menuOpen = false; showNotes = false; }
+	}
+
 	async function openNotes() {
 		showNotes = !showNotes;
 		if (showNotes) {
@@ -22,26 +29,42 @@
 	}
 </script>
 
+<svelte:window onclick={closeMenus} onkeydown={onKeydown} />
+
 <header>
 	<a class="brand" href="/">🏕️ Marsairforce's Basecamp</a>
 	<div class="spacer"></div>
 	{#if auth.me?.user}
+		{#if auth.me.has_access}
 		<button class="bell" onclick={openNotes} aria-label="Notifications">
 			🔔{#if auth.unread > 0}<span class="badge">{auth.unread}</span>{/if}
 		</button>
+		{/if}
 		<div class="user-menu">
 			<button aria-haspopup="menu" aria-expanded={menuOpen}
 				onclick={() => (menuOpen = !menuOpen)}>
-				{auth.me.user.display_name} ▾
+				{#if auth.me.user.avatar && !auth.me.user.avatar.startsWith('http')}{auth.me.user.avatar} {/if}{auth.me.user.display_name} ▾
 			</button>
 			{#if menuOpen}
 				<div class="dropdown" role="menu">
 					<p class="muted small">
-						{auth.me.roles.join(', ') || 'no roles granted'}
+						{#if auth.me.user.username}@{auth.me.user.username} · {/if}{auth.me.roles.join(', ') || 'no roles granted'}
 						· via {auth.me.user.auth_method}
 					</p>
-					{#if auth.me.issuer_url}
+					{#if auth.me.roles.includes('site_admin') && auth.me.user.auth_method !== 'pin'}
+						<a role="menuitem" href="#settings/database"
+							onclick={() => {
+								menuOpen = false;
+								// Already on that hash: no hashchange fires,
+								// so nudge the page's listener manually.
+								if (location.hash === '#settings/database') {
+									window.dispatchEvent(new HashChangeEvent('hashchange'));
+								}
+							}}>🛠️ Settings</a>
+					{/if}
+					{#if auth.me.issuer_url && auth.me.user.auth_method === 'oidc'}
 						<a role="menuitem" href="{auth.me.issuer_url}/profile">Janus profile</a>
+						<a role="menuitem" href="{auth.me.issuer_url}/sessions">Janus sessions</a>
 					{/if}
 					<button role="menuitem" onclick={logout}>Log out</button>
 				</div>

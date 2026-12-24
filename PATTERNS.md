@@ -63,3 +63,88 @@ parent/teacher analytics; student-facing payloads strip both fields
 server-side (`skill_json(for_student)`), so the UI cannot leak them.
 Backfill is framed as "strengthen the ground under it", never
 demotion.
+
+## 2026-12-24 — PostgreSQL backend + Settings wizard (Bandscope shape)
+
+**Pattern.** `src/db.rs` + `src/backend.rs` adapted from Bandscope
+(Janus Phase 1.5 lineage): sqlx Any driver, one `Pool` type,
+`DATABASE_URL` picks SQLite/Postgres, `BASECAMP_DB_SCHEMA` a
+dedicated schema in a shared database (search_path pinned per
+connection, blank = public pinned, never `"$user",public`).
+Migrations in `migrations/{sqlite,postgres}/` at identical
+versions; the SQLite file is untouched so existing checksums
+hold. Wizard contract as siblings: app never writes `.env`,
+target credentials live for one request and are scrubbed from
+errors/logs, source read fully before any wipe, same-database
+guard normalizes host/port/schema aliases (localhost /
+127.0.0.1 / host.docker.internal, omitted :5432, blank vs
+public), non-empty target refused without typed WIPE, FK-order
+copy with row-count verification, maintenance-mode write pause,
+attempt rate limiting, CLI twin (`test-db`/`migrate-db`).
+Sessions/auth_flows excluded (ephemeral credential state);
+profiles including PIN hashes and settings including the
+item-signing secret migrate, so PIN login and in-flight item
+tokens survive the move.
+
+**Portable-SQL audit findings.** Placeholders `?` → `$n`
+everywhere (SQLite tolerates, Postgres requires). `INSERT OR
+IGNORE` → `ON CONFLICT (…) DO NOTHING`. Two-arg `MAX(a,b)` is
+SQLite-only → `CASE WHEN`, target table qualified for Postgres
+DO UPDATE ambiguity. `SUM(BIGINT)`/`AVG` return numeric in
+Postgres, which the Any driver cannot decode → `CAST(… AS
+BIGINT/DOUBLE PRECISION)` in SQL. `ledger.ref` quoted. Booleans
+stay 0/1 BIGINTs, timestamps unix seconds, `day` stays TEXT —
+no type translation in the copy. A test parses both migration
+files and the TableSpec list and fails if shapes drift.
+
+**Divergences.** (1) Test-connect runs the real probe —
+schema existence/USAGE/CREATE, can-create-schema privilege,
+target table list, non-empty reason — not just `SELECT 1`, and
+returns warnings to the wizard; Bandscope's only connects.
+(2) Wizard handlers gate themselves (`site_admin`, never PIN)
+because auth::classify has no `/api/settings/` rule yet and
+AnyRole would admit a PIN session; a Site rule there is welcome
+defense in depth. (3) Single-page frontend: Settings is a view
+with left tabs (Profiles / Database backend) and hash
+deep-links, not a route. (4) `DbConfig` has no Debug derive —
+the URL carries a password.
+
+## 2026-12-24 — Janus-wiring audit: PIN/revocation model as implemented
+
+**Pattern.** PIN login in Janus mode now fails closed: the
+profile's sub must have a local `app_users` record (refreshed at
+the student's own Janus login) containing the `student` role —
+no record, no grant, or a `demo-`/`local-` sub all refuse.
+OIDC sessions take roles from that same local record at request
+time; PIN sessions are forced to `[student]` and never inherit
+the account's Janus roles; demo sessions never resolve in Janus
+mode. The remembered-device cookie is a signed list (up to 5
+profile ids, HMAC with the item secret, HttpOnly) extended by
+PIN login, create-student and PIN reset; an unsigned/forged
+cookie is an empty picker in Janus mode (standalone keeps
+offering its demo students). Create-student upserts on
+`janus_sub` (existing student profile updated, non-student a
+clean 409) with a picker of granted-but-unlinked Janus
+students; teacher PIN reset matches parent. Back-channel
+logout also deletes the sub's PIN sessions. Disabling a
+profile is the kill switch for PIN and OIDC alike (callback
+refuses, live sessions stop resolving); PIN reset kills PIN
+sessions. Logout only bounces OIDC sessions to Janus
+end-session (with `client_id`), and `POST /auth/logout` is
+CSRF-checked (back-channel exempt, it carries its own signed
+token). `/api/settings/` is site-admin in `classify` now —
+defense in depth behind the wizard's own gate, superseding
+divergence (2) in the entry above. A bare `admin` role is not
+aliased to `site_admin`; only `site-admin`/`content-admin`
+spellings normalize.
+
+**Honest limits.** Janus exposes no grant-status API yet, so
+revoking the student grant in Janus does **not** by itself
+reach PIN minting: PIN login checks the locally recorded
+grant, which only refreshes when the student next signs in
+through Janus. Until a grant-status API exists, the levers
+that actually stop PIN access are: disable the profile, reset
+the PIN, or end the student's own Janus session so
+back-channel logout kills the PIN sessions. Provisioning a
+Janus user from inside Basecamp is still link-by-sub/picker
+only.
