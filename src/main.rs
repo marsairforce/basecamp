@@ -1,14 +1,19 @@
 //! Marsairforce's Basecamp — Ontario curriculum practice, K–12.
 //!
-//! One Rust binary: axum API + SQLite working store, SvelteKit SPA
-//! served by nginx in Docker (vite dev proxy locally). Modules:
-//! `auth` (Janus OIDC / student PIN / demo), `engine` (activity
-//! generation, grading, coin/mastery/streak rules), `seed`
-//! (seed CSV + user overlay lifecycle). This file is routes and
-//! handlers; business rules that can be pure live in `engine` so
-//! they are unit-tested without a database.
+//! One Rust binary: axum API + SQLite/Postgres working store,
+//! SvelteKit SPA served by nginx in Docker (vite dev proxy
+//! locally). Modules: `auth` (Janus OIDC / student PIN / demo),
+//! `engine` (activity generation, grading, coin/mastery/streak
+//! rules), `seed` (seed CSV + user overlay lifecycle), `db`
+//! (backend selection: DATABASE_URL + BASECAMP_DB_SCHEMA), and
+//! `backend` (Settings database-backend migration wizard + CLI
+//! twin). This file is routes and handlers; business rules that
+//! can be pure live in `engine` so they are unit-tested without
+//! a database.
 
 mod auth;
+mod backend;
+mod db;
 mod engine;
 mod seed;
 
@@ -27,12 +32,12 @@ use axum::{
 };
 use engine::Skill;
 use serde::Deserialize;
-use sqlx::SqlitePool;
+use db::Pool;
 use std::collections::HashMap;
 
 #[derive(Clone)]
 struct AppState {
-    pool: SqlitePool,
+    pool: Pool,
     auth: AuthState,
     secret: String,
 }
@@ -59,7 +64,7 @@ fn verify_pin(pin: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn load_skills(pool: &SqlitePool) -> Result<Vec<Skill>, sqlx::Error> {
+async fn load_skills(pool: &Pool) -> Result<Vec<Skill>, sqlx::Error> {
     let rows: Vec<(String, String, String, String, i64, String, String, String, String)> =
         sqlx::query_as(
             "SELECT slug, name, subject, strand, grade, expectation, template, \
@@ -73,7 +78,7 @@ async fn load_skills(pool: &SqlitePool) -> Result<Vec<Skill>, sqlx::Error> {
     }).collect())
 }
 
-async fn load_words(pool: &SqlitePool) -> Vec<(String, i64, String, String)> {
+async fn load_words(pool: &Pool) -> Vec<(String, i64, String, String)> {
     sqlx::query_as("SELECT word, level, kind, hint FROM words WHERE deleted = 0")
         .fetch_all(pool).await.unwrap_or_default()
 }
@@ -94,21 +99,21 @@ fn skill_json(s: &Skill, for_student: bool) -> serde_json::Value {
     }
 }
 
-async fn balance(pool: &SqlitePool, student_id: i64) -> i64 {
-    sqlx::query_scalar("SELECT COALESCE(SUM(delta), 0) FROM ledger WHERE student_id = ?")
+async fn balance(pool: &Pool, student_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT CAST(COALESCE(SUM(delta), 0) AS BIGINT) FROM ledger WHERE student_id = $1")
         .bind(student_id).fetch_one(pool).await.unwrap_or(0)
 }
 
-async fn mastery_map(pool: &SqlitePool, student_id: i64) -> HashMap<String, String> {
+async fn mastery_map(pool: &Pool, student_id: i64) -> HashMap<String, String> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT skill, state FROM mastery WHERE student_id = ?",
+        "SELECT skill, state FROM mastery WHERE student_id = $1",
     ).bind(student_id).fetch_all(pool).await.unwrap_or_default();
     rows.into_iter().collect()
 }
 
-async fn streak_of(pool: &SqlitePool, student_id: i64) -> i64 {
+async fn streak_of(pool: &Pool, student_id: i64) -> i64 {
     let days: Vec<String> = sqlx::query_scalar(
-        "SELECT day FROM plan_days WHERE student_id = ? AND completed = 1",
+        "SELECT day FROM plan_days WHERE student_id = $1 AND completed = 1",
     ).bind(student_id).fetch_all(pool).await.unwrap_or_default();
     let nums: Vec<i64> = days.iter().map(|d| auth::day_number(d)).collect();
     engine::streak(&nums, auth::day_number(&auth::today()))
@@ -179,20 +184,36 @@ async fn answer(State(st): State<AppState>, Json(req): Json<AnswerReq>) -> ApiRe
 }
 
 async fn picker(State(st): State<AppState>, headers: HeaderMap) -> ApiResult {
-    // Remembered device: only the remembered profile is offered.
-    // Standalone/demo mode also offers the seeded demo student.
-    let remembered = auth::cookie_value(&headers, auth::REMEMBER_COOKIE)
-        .and_then(|v| v.parse::<i64>().ok());
-    let rows: Vec<(i64, String, String)> = if let Some(id) = remembered {
-        sqlx::query_as("SELECT id, display_name, avatar FROM profiles \
-                        WHERE id = ? AND kind = 'student' AND enabled = 1 AND pin_hash IS NOT NULL")
-            .bind(id).fetch_all(&st.pool).await.unwrap_or_default()
-    } else if !st.auth.is_janus() {
+    // Remembered device: only profile ids carried by a validly
+    // signed remember cookie are offered in Janus mode — an
+    // unsigned/forged cookie is an empty picker, never a way to
+    // enumerate another family's student. Standalone mode keeps
+    // its demo behavior: every seeded/created student profile is
+    // offered, signed cookie or not (there is no real account
+    // boundary to protect in demo mode).
+    let rows: Vec<(i64, String, String)> = if st.auth.is_janus() {
+        let ids = auth::remembered_ids(&st.auth, &headers);
+        if ids.is_empty() {
+            vec![]
+        } else {
+            let placeholders = (1..=ids.len())
+                .map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
+            let sql = format!(
+                "SELECT id, display_name, avatar FROM profiles \
+                 WHERE id IN ({placeholders}) AND kind = 'student' \
+                 AND enabled = 1 AND pin_hash IS NOT NULL"
+            );
+            let mut q = sqlx::query_as::<_, (i64, String, String)>(&sql);
+            for id in &ids { q = q.bind(id); }
+            let mut rows = q.fetch_all(&st.pool).await.unwrap_or_default();
+            // Preserve remembered order (most recent first).
+            rows.sort_by_key(|r| ids.iter().position(|i| *i == r.0).unwrap_or(usize::MAX));
+            rows
+        }
+    } else {
         sqlx::query_as("SELECT id, display_name, avatar FROM profiles \
                         WHERE kind = 'student' AND enabled = 1 AND pin_hash IS NOT NULL ORDER BY id")
             .fetch_all(&st.pool).await.unwrap_or_default()
-    } else {
-        vec![]
     };
     Ok(Json(serde_json::json!({
         "profiles": rows.iter().map(|r| serde_json::json!({
@@ -208,13 +229,13 @@ struct PinLogin {
     pin: String,
 }
 
-async fn login_pin(State(st): State<AppState>, Json(req): Json<PinLogin>) -> Response {
+async fn login_pin(State(st): State<AppState>, headers: HeaderMap, Json(req): Json<PinLogin>) -> Response {
     if !st.auth.pin_rate_ok(req.profile_id) {
         return err(StatusCode::TOO_MANY_REQUESTS, "too many tries; wait a minute").into_response();
     }
     let row: Option<(String, Option<String>, i64, i64, i64)> = sqlx::query_as(
         "SELECT janus_sub, pin_hash, pin_failures, pin_locked_until, enabled \
-         FROM profiles WHERE id = ? AND kind = 'student'",
+         FROM profiles WHERE id = $1 AND kind = 'student'",
     ).bind(req.profile_id).fetch_optional(&st.pool).await.ok().flatten();
     let Some((sub, pin_hash, failures, locked_until, enabled)) = row else {
         return err(StatusCode::UNAUTHORIZED, "profile not found").into_response();
@@ -229,28 +250,41 @@ async fn login_pin(State(st): State<AppState>, Json(req): Json<PinLogin>) -> Res
     if !ok {
         let failures = failures + 1;
         let lock = if failures >= 5 { auth::now() + 15 * 60 } else { 0 };
-        let _ = sqlx::query("UPDATE profiles SET pin_failures = ?, pin_locked_until = ? WHERE id = ?")
+        let _ = sqlx::query("UPDATE profiles SET pin_failures = $1, pin_locked_until = $2 WHERE id = $3")
             .bind(if lock > 0 { 0 } else { failures }).bind(lock).bind(req.profile_id)
             .execute(&st.pool).await;
         return err(StatusCode::UNAUTHORIZED, "wrong PIN").into_response();
     }
-    // Janus mode revocation check: if we have a local record of this
-    // user's Janus roles, the student grant must still be there.
-    // (Live server-to-server revalidation against Janus is not yet
-    // wired — see PATTERNS.md; back-channel logout kills sessions.)
+    // Janus mode: fail closed. PIN minting requires a local
+    // record (app_users, refreshed at the student's own Janus
+    // login) showing the student role — no record, or a record
+    // without the grant, refuses. Demo/local subs never mint in
+    // Janus mode. Honest limits: this checks the locally
+    // recorded grant, not Janus live — Janus exposes no
+    // grant-status API yet, so revoking the grant in Janus does
+    // not reach PIN minting until the profile is disabled (kill
+    // switch), the PIN is reset, or the student's own Janus
+    // session ends and back-channel logout kills PIN sessions.
+    // When a grant-status API exists, revalidate here.
     if st.auth.is_janus() {
+        if sub.starts_with("demo-") || sub.starts_with("local-") {
+            return err(StatusCode::FORBIDDEN,
+                "this profile is not linked to a Janus account").into_response();
+        }
         let roles_json: Option<String> = sqlx::query_scalar(
-            "SELECT roles_json FROM app_users WHERE sub = ?",
+            "SELECT roles_json FROM app_users WHERE sub = $1",
         ).bind(&sub).fetch_optional(&st.pool).await.ok().flatten();
-        if let Some(rj) = roles_json {
-            let roles: Vec<String> = serde_json::from_str(&rj).unwrap_or_default();
-            if !roles.iter().any(|r| r == auth::ROLE_STUDENT) {
-                return err(StatusCode::FORBIDDEN,
-                    "student access has not been granted in Janus").into_response();
-            }
+        let granted = roles_json.as_deref()
+            .map(|rj| auth::normalize_roles(
+                &serde_json::from_str::<Vec<String>>(rj).unwrap_or_default())
+                .iter().any(|r| r == auth::ROLE_STUDENT))
+            .unwrap_or(false);
+        if !granted {
+            return err(StatusCode::FORBIDDEN,
+                "student access has not been granted in Janus").into_response();
         }
     }
-    let _ = sqlx::query("UPDATE profiles SET pin_failures = 0, pin_locked_until = 0 WHERE id = ?")
+    let _ = sqlx::query("UPDATE profiles SET pin_failures = 0, pin_locked_until = 0 WHERE id = $1")
         .bind(req.profile_id).execute(&st.pool).await;
     match auth::mint_session(&st.auth, &sub, Some(req.profile_id), "pin",
         &[auth::ROLE_STUDENT.to_string()], None).await
@@ -261,7 +295,7 @@ async fn login_pin(State(st): State<AppState>, Json(req): Json<PinLogin>) -> Res
                 resp.headers_mut().append(header::SET_COOKIE, c.parse().unwrap());
             }
             resp.headers_mut().append(header::SET_COOKIE,
-                auth::remember_cookie(&st.auth, req.profile_id).parse().unwrap());
+                auth::remember_cookie(&st.auth, &auth::remembered_ids(&st.auth, &headers), req.profile_id).parse().unwrap());
             resp
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("session failed: {e}")).into_response(),
@@ -285,7 +319,7 @@ async fn login_demo(State(st): State<AppState>, Json(req): Json<DemoLogin>) -> R
         _ => return err(StatusCode::BAD_REQUEST, "unknown demo role").into_response(),
     };
     let profile_id: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM profiles WHERE janus_sub = ?",
+        "SELECT id FROM profiles WHERE janus_sub = $1",
     ).bind(sub).fetch_optional(&st.pool).await.ok().flatten();
     match auth::mint_session(&st.auth, sub, profile_id, "demo", &roles, None).await {
         Ok((token, csrf)) => {
@@ -323,8 +357,8 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
         }
     }
     let due: Vec<String> = sqlx::query_scalar(
-        "SELECT skill FROM mastery WHERE student_id = ? AND state = 'solid' \
-         AND review_due > 0 AND review_due <= ? LIMIT 1",
+        "SELECT skill FROM mastery WHERE student_id = $1 AND state = 'solid' \
+         AND review_due > 0 AND review_due <= $2 LIMIT 1",
     ).bind(student_id).bind(auth::now()).fetch_all(&st.pool).await.unwrap_or_default();
     for slug in due {
         if let Some(s) = skills.iter().find(|s| s.slug == slug) {
@@ -336,7 +370,7 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
     }
     let recs: Vec<(i64, String, String)> = sqlx::query_as(
         "SELECT id, skill, note FROM recommendations \
-         WHERE student_id = ? AND done = 0 ORDER BY created_at DESC",
+         WHERE student_id = $1 AND done = 0 ORDER BY created_at DESC",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let recommended: Vec<serde_json::Value> = recs.iter().filter_map(|(id, slug, note)| {
         skills.iter().find(|s| &s.slug == slug).map(|s| serde_json::json!({
@@ -344,20 +378,20 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
         }))
     }).collect();
     let badges: Vec<String> = sqlx::query_scalar(
-        "SELECT skill FROM badges WHERE student_id = ? ORDER BY awarded_at",
+        "SELECT skill FROM badges WHERE student_id = $1 ORDER BY awarded_at",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let goals: (i64, i64, i64) = sqlx::query_as(
-        "SELECT minutes_math, minutes_language, days_per_week FROM goals WHERE student_id = ?",
+        "SELECT minutes_math, minutes_language, days_per_week FROM goals WHERE student_id = $1",
     ).bind(student_id).fetch_optional(&st.pool).await.ok().flatten()
         .unwrap_or((15, 15, 5));
     let credit: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT subject, COALESCE(SUM(credit_minutes), 0) FROM sets_completed \
-         WHERE student_id = ? AND day = ? GROUP BY subject",
+        "SELECT subject, CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed \
+         WHERE student_id = $1 AND day = $2 GROUP BY subject",
     ).bind(student_id).bind(auth::today()).fetch_all(&st.pool).await.unwrap_or_default();
     let credit_of = |subject: &str| credit.iter()
         .find(|(s, _)| s == subject).map(|(_, v)| *v).unwrap_or(0.0);
     let plan_done: i64 = sqlx::query_scalar(
-        "SELECT completed FROM plan_days WHERE student_id = ? AND day = ?",
+        "SELECT completed FROM plan_days WHERE student_id = $1 AND day = $2",
     ).bind(student_id).bind(auth::today()).fetch_optional(&st.pool).await
         .ok().flatten().unwrap_or(0);
     Ok(Json(serde_json::json!({
@@ -416,14 +450,14 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         let _ = sqlx::query(
             "INSERT INTO attempts (student_id, skill, template, first_try_correct, \
              final_correct, hints, ms, misconception, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         ).bind(student_id).bind(&skill.slug).bind(&skill.template)
         .bind(r.first_try_correct as i64).bind(r.final_correct as i64)
         .bind(r.hints).bind(r.ms.clamp(0, 120_000)).bind(&r.misconception).bind(t)
         .execute(&st.pool).await;
     }
     let prev: Option<(String, i64, i64)> = sqlx::query_as(
-        "SELECT state, attempts, first_correct FROM mastery WHERE student_id = ? AND skill = ?",
+        "SELECT state, attempts, first_correct FROM mastery WHERE student_id = $1 AND skill = $2",
     ).bind(student_id).bind(&skill.slug).fetch_optional(&st.pool).await.ok().flatten();
     let (prev_state, prev_attempts, prev_first) = prev
         .unwrap_or_else(|| ("unseen".into(), 0, 0));
@@ -433,13 +467,14 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let review_due = if new_state == "solid" { t + 7 * 86400 } else { 0 };
     sqlx::query(
         "INSERT INTO mastery (student_id, skill, state, attempts, first_correct, \
-         best_accuracy, last_at, solid_at, review_due) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         best_accuracy, last_at, solid_at, review_due) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          ON CONFLICT(student_id, skill) DO UPDATE SET state = excluded.state, \
          attempts = excluded.attempts, first_correct = excluded.first_correct, \
-         best_accuracy = MAX(best_accuracy, excluded.best_accuracy), \
+         best_accuracy = CASE WHEN excluded.best_accuracy > mastery.best_accuracy \
+                    THEN excluded.best_accuracy ELSE mastery.best_accuracy END, \
          last_at = excluded.last_at, \
-         solid_at = CASE WHEN excluded.state = 'solid' AND solid_at = 0 \
-                    THEN excluded.solid_at ELSE solid_at END, \
+         solid_at = CASE WHEN excluded.state = 'solid' AND mastery.solid_at = 0 \
+                    THEN excluded.solid_at ELSE mastery.solid_at END, \
          review_due = excluded.review_due",
     ).bind(student_id).bind(&skill.slug).bind(new_state).bind(total_attempts)
     .bind(prev_first + first_correct as i64).bind(accuracy).bind(t)
@@ -449,20 +484,22 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     // Coins: pool paid against best result; only improvement pays.
     let best: (f64, i64, i64, i64) = sqlx::query_as(
         "SELECT best_accuracy, best_avg_ms, coins_paid, speed_bonus_paid \
-         FROM module_best WHERE student_id = ? AND skill = ?",
+         FROM module_best WHERE student_id = $1 AND skill = $2",
     ).bind(student_id).bind(&skill.slug).fetch_optional(&st.pool).await
         .ok().flatten().unwrap_or((0.0, 0, 0, 0));
     let (coin_delta, speed_bonus) = engine::coin_delta(
         accuracy, avg_ms, best.0, best.1, best.2, best.3, already_solid);
     sqlx::query(
         "INSERT INTO module_best (student_id, skill, best_accuracy, best_avg_ms, \
-         coins_paid, speed_bonus_paid) VALUES (?, ?, ?, ?, ?, ?) \
+         coins_paid, speed_bonus_paid) VALUES ($1, $2, $3, $4, $5, $6) \
          ON CONFLICT(student_id, skill) DO UPDATE SET \
-         best_accuracy = MAX(best_accuracy, excluded.best_accuracy), \
+         best_accuracy = CASE WHEN excluded.best_accuracy > module_best.best_accuracy \
+             THEN excluded.best_accuracy ELSE module_best.best_accuracy END, \
          best_avg_ms = CASE WHEN excluded.best_avg_ms > 0 AND \
-             (best_avg_ms = 0 OR excluded.best_avg_ms < best_avg_ms) \
-             THEN excluded.best_avg_ms ELSE best_avg_ms END, \
-         coins_paid = coins_paid + ?, speed_bonus_paid = speed_bonus_paid + ?",
+             (module_best.best_avg_ms = 0 OR excluded.best_avg_ms < module_best.best_avg_ms) \
+             THEN excluded.best_avg_ms ELSE module_best.best_avg_ms END, \
+         coins_paid = module_best.coins_paid + $7, \
+         speed_bonus_paid = module_best.speed_bonus_paid + $8",
     ).bind(student_id).bind(&skill.slug).bind(accuracy).bind(avg_ms)
     .bind(coin_delta - speed_bonus).bind(speed_bonus)
     .bind(coin_delta - speed_bonus).bind(speed_bonus)
@@ -481,7 +518,8 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let mut new_badge = false;
     if new_state == "solid" && !already_solid {
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO badges (student_id, skill, awarded_at) VALUES (?, ?, ?)",
+            "INSERT INTO badges (student_id, skill, awarded_at) VALUES ($1, $2, $3) \
+             ON CONFLICT(student_id, skill) DO NOTHING",
         ).bind(student_id).bind(&skill.slug).bind(t).execute(&st.pool).await
             .map_err(db_err)?;
         if inserted.rows_affected() > 0 {
@@ -493,29 +531,29 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let mut credit = engine::credit_minutes(items, already_solid);
     if already_solid {
         let used: f64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(credit_minutes), 0) FROM sets_completed \
-             WHERE student_id = ? AND day = ? AND subject = ?",
+            "SELECT CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed \
+             WHERE student_id = $1 AND day = $2 AND subject = $3",
         ).bind(student_id).bind(auth::today()).bind(&skill.subject)
         .fetch_one(&st.pool).await.unwrap_or(0.0);
         credit = credit.min((5.0 - used).max(0.0));
     }
     sqlx::query(
         "INSERT INTO sets_completed (student_id, skill, subject, items, accuracy, \
-         avg_ms, coins, credit_minutes, created_at, day) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         avg_ms, coins, credit_minutes, created_at, day) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     ).bind(student_id).bind(&skill.slug).bind(&skill.subject).bind(items as i64)
     .bind(accuracy).bind(avg_ms).bind(coin_delta).bind(credit).bind(t).bind(auth::today())
     .execute(&st.pool).await.map_err(db_err)?;
     let _ = sqlx::query(
-        "UPDATE recommendations SET done = 1 WHERE student_id = ? AND skill = ? AND done = 0",
+        "UPDATE recommendations SET done = 1 WHERE student_id = $1 AND skill = $2 AND done = 0",
     ).bind(student_id).bind(&skill.slug).execute(&st.pool).await;
 
     // Daily plan completion: credit targets met in both subjects.
     let goals: (i64, i64) = sqlx::query_as(
-        "SELECT minutes_math, minutes_language FROM goals WHERE student_id = ?",
+        "SELECT minutes_math, minutes_language FROM goals WHERE student_id = $1",
     ).bind(student_id).fetch_optional(&st.pool).await.ok().flatten().unwrap_or((15, 15));
     let credit_rows: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT subject, COALESCE(SUM(credit_minutes), 0) FROM sets_completed \
-         WHERE student_id = ? AND day = ? GROUP BY subject",
+        "SELECT subject, CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed \
+         WHERE student_id = $1 AND day = $2 GROUP BY subject",
     ).bind(student_id).bind(auth::today()).fetch_all(&st.pool).await.unwrap_or_default();
     let credit_of = |subject: &str| credit_rows.iter()
         .find(|(s, _)| s == subject).map(|(_, v)| *v).unwrap_or(0.0);
@@ -524,7 +562,8 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let mut plan_just_done = false;
     if plan_met {
         let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO plan_days (student_id, day, completed) VALUES (?, ?, 1)",
+            "INSERT INTO plan_days (student_id, day, completed) VALUES ($1, $2, 1) \
+             ON CONFLICT(student_id, day) DO NOTHING",
         ).bind(student_id).bind(auth::today()).execute(&st.pool).await.map_err(db_err)?;
         if inserted.rows_affected() > 0 {
             plan_just_done = true;
@@ -537,7 +576,7 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     }
     for (delta, reason, ref_) in ledger_rows {
         let _ = sqlx::query(
-            "INSERT INTO ledger (student_id, delta, reason, ref, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO ledger (student_id, delta, reason, \"ref\", created_at) VALUES ($1, $2, $3, $4, $5)",
         ).bind(student_id).bind(delta).bind(reason).bind(ref_).bind(t)
         .execute(&st.pool).await;
     }
@@ -568,15 +607,15 @@ async fn student_store(State(st): State<AppState>, Extension(user): Extension<Cu
         .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
     let rewards: Vec<(i64, String, i64, i64, i64)> = sqlx::query_as(
         "SELECT id, name, price, stock, cooldown_days FROM rewards \
-         WHERE student_id = ? AND active = 1 ORDER BY price",
+         WHERE student_id = $1 AND active = 1 ORDER BY price",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let ledger: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT delta, reason, created_at FROM ledger \
-         WHERE student_id = ? ORDER BY id DESC LIMIT 30",
+         WHERE student_id = $1 ORDER BY id DESC LIMIT 30",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let redemptions: Vec<(i64, String, i64, String)> = sqlx::query_as(
         "SELECT id, name, price, status FROM redemptions \
-         WHERE student_id = ? ORDER BY id DESC LIMIT 20",
+         WHERE student_id = $1 ORDER BY id DESC LIMIT 20",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "balance": balance(&st.pool, student_id).await,
@@ -602,7 +641,7 @@ async fn student_redeem(State(st): State<AppState>, Extension(user): Extension<C
         .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
     let reward: Option<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT name, price, stock, cooldown_days FROM rewards \
-         WHERE id = ? AND student_id = ? AND active = 1",
+         WHERE id = $1 AND student_id = $2 AND active = 1",
     ).bind(body.reward_id).bind(student_id)
     .fetch_optional(&st.pool).await.ok().flatten();
     let Some((name, price, stock, cooldown)) = reward else {
@@ -613,7 +652,7 @@ async fn student_redeem(State(st): State<AppState>, Extension(user): Extension<C
     }
     if cooldown > 0 {
         let last: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(created_at) FROM redemptions WHERE reward_id = ? AND status != 'refunded'",
+            "SELECT MAX(created_at) FROM redemptions WHERE reward_id = $1 AND status != 'refunded'",
         ).bind(body.reward_id).fetch_optional(&st.pool).await.ok().flatten();
         if let Some(last) = last {
             if auth::now() - last < cooldown * 86400 {
@@ -626,21 +665,21 @@ async fn student_redeem(State(st): State<AppState>, Extension(user): Extension<C
     }
     let t = auth::now();
     sqlx::query(
-        "INSERT INTO ledger (student_id, delta, reason, ref, created_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO ledger (student_id, delta, reason, \"ref\", created_at) VALUES ($1, $2, $3, $4, $5)",
     ).bind(student_id).bind(-price).bind(format!("Store: {name}"))
     .bind(body.reward_id.to_string()).bind(t).execute(&st.pool).await.map_err(db_err)?;
     sqlx::query(
         "INSERT INTO redemptions (reward_id, student_id, name, price, status, created_at) \
-         VALUES (?, ?, ?, ?, 'pending', ?)",
+         VALUES ($1, $2, $3, $4, 'pending', $5)",
     ).bind(body.reward_id).bind(student_id).bind(&name).bind(price).bind(t)
     .execute(&st.pool).await.map_err(db_err)?;
     // Notify linked parents: time to pay up.
     let parents: Vec<String> = sqlx::query_scalar(
-        "SELECT parent_sub FROM parent_links WHERE student_id = ?",
+        "SELECT parent_sub FROM parent_links WHERE student_id = $1",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     for parent in parents {
         let _ = sqlx::query(
-            "INSERT INTO notifications (sub, text, created_at) VALUES (?, ?, ?)",
+            "INSERT INTO notifications (sub, text, created_at) VALUES ($1, $2, $3)",
         ).bind(parent)
         .bind(format!("{} redeemed “{name}” for {price} capers — time to pay up!", user.display_name))
         .bind(t).execute(&st.pool).await;
@@ -662,7 +701,7 @@ async fn linked_students(st: &AppState, user: &CurrentUser, table: &str, col: &s
     }
     sqlx::query_as(&format!(
         "SELECT p.id, p.display_name, p.avatar FROM profiles p \
-         JOIN {table} l ON l.student_id = p.id WHERE l.{col} = ? ORDER BY p.display_name"
+         JOIN {table} l ON l.student_id = p.id WHERE l.{col} = $1 ORDER BY p.display_name"
     )).bind(&user.sub).fetch_all(&st.pool).await.unwrap_or_default()
 }
 
@@ -673,7 +712,7 @@ async fn check_linked(st: &AppState, user: &CurrentUser, student_id: i64,
         return Ok(());
     }
     let n: i64 = sqlx::query_scalar(&format!(
-        "SELECT COUNT(*) FROM {table} WHERE {col} = ? AND student_id = ?"
+        "SELECT COUNT(*) FROM {table} WHERE {col} = $1 AND student_id = $2"
     )).bind(&user.sub).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0);
     if n == 0 {
         return Err(err(StatusCode::FORBIDDEN, "that student is not linked to you"));
@@ -684,9 +723,13 @@ async fn check_linked(st: &AppState, user: &CurrentUser, student_id: i64,
 async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
     let skills = load_skills(&st.pool).await.unwrap_or_default();
     let mastery = mastery_map(&st.pool, student_id).await;
-    let attempts: Vec<(String, i64, i64, i64)> = sqlx::query_as(
-        "SELECT skill, COUNT(*), SUM(first_try_correct), AVG(ms) FROM attempts \
-         WHERE student_id = ? GROUP BY skill",
+    // CASTs are load-bearing: Postgres SUM(BIGINT)/AVG return
+    // numeric, which the sqlx Any driver cannot decode; SQLite
+    // accepts the same casts (BIGINT/DOUBLE PRECISION affinity).
+    let attempts: Vec<(String, i64, i64, f64)> = sqlx::query_as(
+        "SELECT skill, COUNT(*), CAST(COALESCE(SUM(first_try_correct), 0) AS BIGINT), \
+         CAST(COALESCE(AVG(ms), 0) AS DOUBLE PRECISION) FROM attempts \
+         WHERE student_id = $1 GROUP BY skill",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let att_of = |slug: &str| attempts.iter().find(|a| a.0 == slug);
     let rows: Vec<serde_json::Value> = skills.iter().map(|s| {
@@ -701,10 +744,10 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         })
     }).collect();
     let sets: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sets_completed WHERE student_id = ?",
+        "SELECT COUNT(*) FROM sets_completed WHERE student_id = $1",
     ).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0);
     let minutes: f64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(credit_minutes), 0) FROM sets_completed WHERE student_id = ?",
+        "SELECT CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed WHERE student_id = $1",
     ).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0.0);
     serde_json::json!({
         "skills": rows,
@@ -728,7 +771,7 @@ async fn parent_children(State(st): State<AppState>, Extension(user): Extension<
     let pending: Vec<(i64, i64, String, i64)> = sqlx::query_as(
         "SELECT r.id, r.student_id, r.name, r.price FROM redemptions r \
          JOIN parent_links l ON l.student_id = r.student_id \
-         WHERE l.parent_sub = ? AND r.status = 'pending' ORDER BY r.id",
+         WHERE l.parent_sub = $1 AND r.status = 'pending' ORDER BY r.id",
     ).bind(&user.sub).fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "children": out,
@@ -752,7 +795,7 @@ async fn parent_goals(State(st): State<AppState>, Extension(user): Extension<Cur
     check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
     sqlx::query(
         "INSERT INTO goals (student_id, minutes_math, minutes_language, days_per_week) \
-         VALUES (?, ?, ?, ?) ON CONFLICT(student_id) DO UPDATE SET \
+         VALUES ($1, $2, $3, $4) ON CONFLICT(student_id) DO UPDATE SET \
          minutes_math = excluded.minutes_math, \
          minutes_language = excluded.minutes_language, \
          days_per_week = excluded.days_per_week",
@@ -775,7 +818,7 @@ async fn recommend(st: &AppState, user: &CurrentUser, body: &RecommendReq,
     check_linked(st, user, body.student_id, table, col).await?;
     sqlx::query(
         "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at) \
-         VALUES (?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5)",
     ).bind(body.student_id).bind(&body.skill).bind(&user.sub)
     .bind(body.note.clone().unwrap_or_default()).bind(auth::now())
     .execute(&st.pool).await.map_err(db_err)?;
@@ -809,7 +852,7 @@ async fn parent_rewards_list(State(st): State<AppState>, Extension(user): Extens
     check_linked(&st, &user, student_id, "parent_links", "parent_sub").await?;
     let rows: Vec<(i64, String, i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT id, name, price, stock, cooldown_days, active FROM rewards \
-         WHERE student_id = ? ORDER BY price",
+         WHERE student_id = $1 ORDER BY price",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "rewards": rows.iter().map(|r| serde_json::json!({
@@ -827,7 +870,7 @@ async fn parent_reward_create(State(st): State<AppState>, Extension(user): Exten
     check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
     sqlx::query(
         "INSERT INTO rewards (parent_sub, student_id, name, price, stock, cooldown_days, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     ).bind(&user.sub).bind(body.student_id).bind(&body.name)
     .bind(body.price.max(1)).bind(body.stock.unwrap_or(-1))
     .bind(body.cooldown_days.unwrap_or(0)).bind(auth::now())
@@ -840,8 +883,8 @@ async fn parent_reward_update(State(st): State<AppState>, Extension(user): Exten
 {
     check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
     sqlx::query(
-        "UPDATE rewards SET name = ?, price = ?, stock = ?, cooldown_days = ? \
-         WHERE id = ? AND student_id = ?",
+        "UPDATE rewards SET name = $1, price = $2, stock = $3, cooldown_days = $4 \
+         WHERE id = $5 AND student_id = $6",
     ).bind(&body.name).bind(body.price.max(1)).bind(body.stock.unwrap_or(-1))
     .bind(body.cooldown_days.unwrap_or(0)).bind(id).bind(body.student_id)
     .execute(&st.pool).await.map_err(db_err)?;
@@ -852,11 +895,11 @@ async fn parent_reward_delete(State(st): State<AppState>, Extension(user): Exten
     Path(id): Path<i64>) -> ApiResult
 {
     let student_id: Option<i64> = sqlx::query_scalar(
-        "SELECT student_id FROM rewards WHERE id = ?",
+        "SELECT student_id FROM rewards WHERE id = $1",
     ).bind(id).fetch_optional(&st.pool).await.ok().flatten();
     let student_id = student_id.ok_or_else(|| err(StatusCode::NOT_FOUND, "reward not found"))?;
     check_linked(&st, &user, student_id, "parent_links", "parent_sub").await?;
-    sqlx::query("UPDATE rewards SET active = 0 WHERE id = ?")
+    sqlx::query("UPDATE rewards SET active = 0 WHERE id = $1")
         .bind(id).execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -868,7 +911,7 @@ async fn parent_redemption_decide(State(st): State<AppState>, Extension(user): E
     Path(id): Path<i64>, Json(body): Json<DecideReq>) -> ApiResult
 {
     let row: Option<(i64, i64, String, i64, String)> = sqlx::query_as(
-        "SELECT reward_id, student_id, name, price, status FROM redemptions WHERE id = ?",
+        "SELECT reward_id, student_id, name, price, status FROM redemptions WHERE id = $1",
     ).bind(id).fetch_optional(&st.pool).await.ok().flatten();
     let Some((reward_id, student_id, name, price, status)) = row else {
         return Err(err(StatusCode::NOT_FOUND, "redemption not found"));
@@ -880,18 +923,18 @@ async fn parent_redemption_decide(State(st): State<AppState>, Extension(user): E
     let t = auth::now();
     match body.action.as_str() {
         "fulfil" => {
-            sqlx::query("UPDATE redemptions SET status = 'fulfilled', decided_at = ? WHERE id = ?")
+            sqlx::query("UPDATE redemptions SET status = 'fulfilled', decided_at = $1 WHERE id = $2")
                 .bind(t).bind(id).execute(&st.pool).await.map_err(db_err)?;
             let _ = sqlx::query(
-                "UPDATE rewards SET stock = stock - 1 WHERE id = ? AND stock > 0",
+                "UPDATE rewards SET stock = stock - 1 WHERE id = $1 AND stock > 0",
             ).bind(reward_id).execute(&st.pool).await;
         }
         "refund" => {
-            sqlx::query("UPDATE redemptions SET status = 'refunded', decided_at = ? WHERE id = ?")
+            sqlx::query("UPDATE redemptions SET status = 'refunded', decided_at = $1 WHERE id = $2")
                 .bind(t).bind(id).execute(&st.pool).await.map_err(db_err)?;
             sqlx::query(
-                "INSERT INTO ledger (student_id, delta, reason, ref, created_at) \
-                 VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO ledger (student_id, delta, reason, \"ref\", created_at) \
+                 VALUES ($1, $2, $3, $4, $5)",
             ).bind(student_id).bind(price).bind(format!("Refund: {name}"))
             .bind(id.to_string()).bind(t).execute(&st.pool).await.map_err(db_err)?;
         }
@@ -908,65 +951,219 @@ struct CreateStudent {
     janus_sub: Option<String>,
 }
 
-async fn create_student(st: &AppState, user: &CurrentUser, body: &CreateStudent,
-    table: &str, col: &str) -> ApiResult
+/// Create (or re-link) a student profile. Upsert on janus_sub:
+/// an existing student profile (e.g. auto-created when the
+/// student first signed in through Janus, or created by the
+/// other parent) gets its PIN/avatar/display name updated and
+/// is returned, instead of a uniqueness 500. An existing
+/// non-student profile for that sub is a clean 409 — a parent
+/// account must not be silently turned into a PIN student.
+/// Success also extends the signed remembered-device cookie so
+/// this device's picker offers the student straight away.
+async fn create_student(st: &AppState, user: &CurrentUser, headers: &HeaderMap,
+    body: &CreateStudent, table: &str, col: &str) -> Response
 {
     if body.pin.len() < 4 || !body.pin.chars().all(|c| c.is_ascii_digit()) {
-        return Err(err(StatusCode::BAD_REQUEST, "PIN must be at least 4 digits"));
+        return err(StatusCode::BAD_REQUEST, "PIN must be at least 4 digits").into_response();
     }
-    // In Janus mode the student must already exist in Janus (grant
-    // the student role there, then link by sub). Provisioning a
-    // Janus user from here is not wired yet — see PATTERNS.md.
-    let sub = body.janus_sub.clone().filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("local-student-{}", &auth::random_token()[..12]));
-    let pin_hash = hash_pin(&body.pin)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
-    let id: i64 = sqlx::query_scalar(
-        "INSERT INTO profiles (janus_sub, display_name, avatar, kind, pin_hash, created_at) \
-         VALUES (?, ?, ?, 'student', ?, ?) RETURNING id",
-    ).bind(&sub).bind(&body.display_name)
-    .bind(body.avatar.clone().unwrap_or_else(|| "🏕️".into()))
-    .bind(pin_hash).bind(auth::now())
-    .fetch_one(&st.pool).await.map_err(db_err)?;
-    sqlx::query(&format!(
-        "INSERT OR IGNORE INTO {table} ({col}, student_id) VALUES (?, ?)"
-    )).bind(&user.sub).bind(id).execute(&st.pool).await.map_err(db_err)?;
+    if body.display_name.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "display name is required").into_response();
+    }
+    let janus_sub = body.janus_sub.clone()
+        .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let sub = if st.auth.is_janus() {
+        // In Janus mode the student must already exist in Janus
+        // (grant the student role there, then link by sub — the
+        // unlinked-students picker lists who is waiting).
+        // Provisioning a Janus user from here is not wired yet.
+        // No sub, or a demo/local sub, fails closed.
+        match janus_sub {
+            Some(sub) if !sub.starts_with("demo-") && !sub.starts_with("local-") => {
+                // If we already have a local record for this sub
+                // and it lacks the student grant, refuse now
+                // rather than mint a profile whose PIN can never
+                // log in. (No record yet is fine: the record
+                // lands at the student's first Janus login, and
+                // PIN login fail-closes until then.)
+                let roles_json: Option<String> = sqlx::query_scalar(
+                    "SELECT roles_json FROM app_users WHERE sub = $1",
+                ).bind(&sub).fetch_optional(&st.pool).await.ok().flatten();
+                if let Some(rj) = roles_json {
+                    let granted = auth::normalize_roles(
+                        &serde_json::from_str::<Vec<String>>(&rj).unwrap_or_default())
+                        .iter().any(|r| r == auth::ROLE_STUDENT);
+                    if !granted {
+                        return err(StatusCode::FORBIDDEN,
+                            "that Janus user does not have the student role yet")
+                            .into_response();
+                    }
+                }
+                sub
+            }
+            _ => return err(StatusCode::BAD_REQUEST,
+                "Janus mode needs the student's Janus sub (grant the student role in Janus first)")
+                .into_response(),
+        }
+    } else {
+        janus_sub.unwrap_or_else(||
+            format!("local-student-{}", &auth::random_token()[..12]))
+    };
+    let pin_hash = match hash_pin(&body.pin) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")).into_response(),
+    };
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, kind FROM profiles WHERE janus_sub = $1",
+    ).bind(&sub).fetch_optional(&st.pool).await.ok().flatten();
+    let (id, updated) = match existing {
+        Some((_, kind)) if kind != "student" => {
+            return err(StatusCode::CONFLICT,
+                "that Janus sub already belongs to a non-student profile").into_response();
+        }
+        Some((id, _)) => {
+            let avatar = body.avatar.clone().filter(|a| !a.trim().is_empty());
+            let res = match &avatar {
+                Some(a) => sqlx::query(
+                    "UPDATE profiles SET display_name = $1, avatar = $2, pin_hash = $3, \
+                     pin_failures = 0, pin_locked_until = 0 WHERE id = $4",
+                ).bind(body.display_name.trim()).bind(a).bind(&pin_hash).bind(id)
+                .execute(&st.pool).await,
+                None => sqlx::query(
+                    "UPDATE profiles SET display_name = $1, pin_hash = $2, \
+                     pin_failures = 0, pin_locked_until = 0 WHERE id = $3",
+                ).bind(body.display_name.trim()).bind(&pin_hash).bind(id)
+                .execute(&st.pool).await,
+            };
+            if let Err(e) = res { return db_err(e).into_response(); }
+            // PIN changed: live PIN sessions die, as with reset.
+            let _ = sqlx::query(
+                "DELETE FROM sessions WHERE profile_id = $1 AND auth_method = 'pin'",
+            ).bind(id).execute(&st.pool).await;
+            (id, true)
+        }
+        None => {
+            let inserted: Result<i64, sqlx::Error> = sqlx::query_scalar(
+                "INSERT INTO profiles (janus_sub, display_name, avatar, kind, pin_hash, created_at) \
+                 VALUES ($1, $2, $3, 'student', $4, $5) RETURNING id",
+            ).bind(&sub).bind(body.display_name.trim())
+            .bind(body.avatar.clone().filter(|a| !a.trim().is_empty())
+                .unwrap_or_else(|| "🏕️".into()))
+            .bind(&pin_hash).bind(auth::now())
+            .fetch_one(&st.pool).await;
+            match inserted {
+                Ok(id) => (id, false),
+                // Lost a race with a concurrent create: report a
+                // clean conflict, not a raw database 500.
+                Err(e) if e.to_string().to_lowercase().contains("unique")
+                    || e.to_string().to_lowercase().contains("duplicate") =>
+                    return err(StatusCode::CONFLICT,
+                        "a profile for that Janus sub already exists").into_response(),
+                Err(e) => return db_err(e).into_response(),
+            }
+        }
+    };
+    if let Err(e) = sqlx::query(&format!(
+        "INSERT INTO {table} ({col}, student_id) VALUES ($1, $2) \
+         ON CONFLICT({col}, student_id) DO NOTHING"
+    )).bind(&user.sub).bind(id).execute(&st.pool).await {
+        return db_err(e).into_response();
+    }
     let _ = sqlx::query(
-        "INSERT OR IGNORE INTO goals (student_id) VALUES (?)",
+        "INSERT INTO goals (student_id) VALUES ($1) ON CONFLICT(student_id) DO NOTHING",
     ).bind(id).execute(&st.pool).await;
-    Ok(Json(serde_json::json!({ "ok": true, "id": id, "janus_sub": sub })))
+    let mut resp = Json(serde_json::json!({
+        "ok": true, "id": id, "janus_sub": sub, "updated": updated,
+    })).into_response();
+    resp.headers_mut().append(header::SET_COOKIE,
+        auth::remember_cookie(&st.auth, &auth::remembered_ids(&st.auth, headers), id)
+            .parse().unwrap());
+    resp
 }
 
 async fn parent_create_student(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
-    Json(body): Json<CreateStudent>) -> ApiResult
+    headers: HeaderMap, Json(body): Json<CreateStudent>) -> Response
 {
-    create_student(&st, &user, &body, "parent_links", "parent_sub").await
+    create_student(&st, &user, &headers, &body, "parent_links", "parent_sub").await
 }
 async fn teacher_create_student(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
-    Json(body): Json<CreateStudent>) -> ApiResult
+    headers: HeaderMap, Json(body): Json<CreateStudent>) -> Response
 {
-    create_student(&st, &user, &body, "teacher_links", "teacher_sub").await
+    create_student(&st, &user, &headers, &body, "teacher_links", "teacher_sub").await
+}
+
+/// Janus users holding the student role who are not yet linked
+/// to a PIN student profile — the create-student picker. A
+/// profile auto-created at the student's first Janus login (no
+/// PIN yet) still counts as unlinked: linking sets the PIN via
+/// the create-student upsert. Manual sub entry stays as the
+/// fallback for a student who has never signed in (no local
+/// app_users record exists for them yet).
+async fn unlinked_students(State(st): State<AppState>) -> ApiResult {
+    let rows: Vec<(String, String, String, String, Option<i64>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT u.sub, u.username, u.display_name, u.roles_json, p.id, p.pin_hash \
+             FROM app_users u LEFT JOIN profiles p ON p.janus_sub = u.sub \
+             ORDER BY u.display_name, u.username",
+        ).fetch_all(&st.pool).await.unwrap_or_default();
+    let students: Vec<serde_json::Value> = rows.into_iter().filter_map(|r| {
+        let roles = auth::normalize_roles(
+            &serde_json::from_str::<Vec<String>>(&r.3).unwrap_or_default());
+        if !roles.iter().any(|x| x == auth::ROLE_STUDENT) {
+            return None;
+        }
+        if r.5.is_some() {
+            return None; // already has a PIN profile
+        }
+        Some(serde_json::json!({
+            "sub": r.0, "username": r.1, "display_name": r.2,
+            "profile_id": r.4,
+        }))
+    }).collect();
+    Ok(Json(serde_json::json!({ "students": students })))
 }
 
 #[derive(Deserialize)]
 struct ResetPin { student_id: i64, pin: String }
 
-async fn parent_reset_pin(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
-    Json(body): Json<ResetPin>) -> ApiResult
+/// PIN reset (parent and teacher parity): sets the PIN, kills
+/// live PIN sessions, and remembers the student on this device.
+async fn reset_pin(st: &AppState, user: &CurrentUser, headers: &HeaderMap,
+    body: &ResetPin, table: &str, col: &str) -> Response
 {
-    check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
-    if body.pin.len() < 4 || !body.pin.chars().all(|c| c.is_ascii_digit()) {
-        return Err(err(StatusCode::BAD_REQUEST, "PIN must be at least 4 digits"));
+    if let Err(e) = check_linked(st, user, body.student_id, table, col).await {
+        return e.into_response();
     }
-    let pin_hash = hash_pin(&body.pin)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
-    sqlx::query(
-        "UPDATE profiles SET pin_hash = ?, pin_failures = 0, pin_locked_until = 0 WHERE id = ?",
-    ).bind(pin_hash).bind(body.student_id).execute(&st.pool).await.map_err(db_err)?;
+    if body.pin.len() < 4 || !body.pin.chars().all(|c| c.is_ascii_digit()) {
+        return err(StatusCode::BAD_REQUEST, "PIN must be at least 4 digits").into_response();
+    }
+    let pin_hash = match hash_pin(&body.pin) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")).into_response(),
+    };
+    if let Err(e) = sqlx::query(
+        "UPDATE profiles SET pin_hash = $1, pin_failures = 0, pin_locked_until = 0 WHERE id = $2",
+    ).bind(pin_hash).bind(body.student_id).execute(&st.pool).await {
+        return db_err(e).into_response();
+    }
     // Kill live PIN sessions for that student.
-    let _ = sqlx::query("DELETE FROM sessions WHERE profile_id = ? AND auth_method = 'pin'")
+    let _ = sqlx::query("DELETE FROM sessions WHERE profile_id = $1 AND auth_method = 'pin'")
         .bind(body.student_id).execute(&st.pool).await;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let mut resp = Json(serde_json::json!({ "ok": true })).into_response();
+    resp.headers_mut().append(header::SET_COOKIE,
+        auth::remember_cookie(&st.auth, &auth::remembered_ids(&st.auth, headers),
+            body.student_id).parse().unwrap());
+    resp
+}
+
+async fn parent_reset_pin(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
+    headers: HeaderMap, Json(body): Json<ResetPin>) -> Response
+{
+    reset_pin(&st, &user, &headers, &body, "parent_links", "parent_sub").await
+}
+async fn teacher_reset_pin(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
+    headers: HeaderMap, Json(body): Json<ResetPin>) -> Response
+{
+    reset_pin(&st, &user, &headers, &body, "teacher_links", "teacher_sub").await
 }
 
 async fn teacher_roster(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
@@ -984,7 +1181,7 @@ async fn teacher_roster(State(st): State<AppState>, Extension(user): Extension<C
 async fn notifications(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
     let rows: Vec<(i64, String, i64, i64)> = sqlx::query_as(
         "SELECT id, text, created_at, read_at FROM notifications \
-         WHERE sub = ? ORDER BY id DESC LIMIT 30",
+         WHERE sub = $1 ORDER BY id DESC LIMIT 30",
     ).bind(&user.sub).fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "notifications": rows.iter().map(|r| serde_json::json!({
@@ -995,7 +1192,7 @@ async fn notifications(State(st): State<AppState>, Extension(user): Extension<Cu
 }
 
 async fn notifications_read(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
-    sqlx::query("UPDATE notifications SET read_at = ? WHERE sub = ? AND read_at = 0")
+    sqlx::query("UPDATE notifications SET read_at = $1 WHERE sub = $2 AND read_at = 0")
         .bind(auth::now()).bind(&user.sub).execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1025,8 +1222,8 @@ async fn content_skill_update(State(st): State<AppState>, Path(slug): Path<Strin
     let _: serde_json::Value = serde_json::from_str(&body.params_json)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "params_json is not valid JSON"))?;
     let n = sqlx::query(
-        "UPDATE skills SET name = ?, template = ?, params_json = ?, source = 'user' \
-         WHERE slug = ?",
+        "UPDATE skills SET name = $1, template = $2, params_json = $3, source = 'user' \
+         WHERE slug = $4",
     ).bind(&body.name).bind(&body.template).bind(&body.params_json).bind(&slug)
     .execute(&st.pool).await.map_err(db_err)?;
     if n.rows_affected() == 0 {
@@ -1052,7 +1249,7 @@ struct WordAdd { word: String, level: i64, kind: Option<String>, hint: Option<St
 
 async fn content_word_add(State(st): State<AppState>, Json(body): Json<WordAdd>) -> ApiResult {
     sqlx::query(
-        "INSERT INTO words (word, level, kind, hint, source, deleted) VALUES (?, ?, ?, ?, 'user', 0) \
+        "INSERT INTO words (word, level, kind, hint, source, deleted) VALUES ($1, $2, $3, $4, 'user', 0) \
          ON CONFLICT(word) DO UPDATE SET level = excluded.level, kind = excluded.kind, \
          hint = excluded.hint, source = 'user', deleted = 0",
     ).bind(body.word.trim().to_lowercase()).bind(body.level.clamp(1, 9))
@@ -1098,10 +1295,10 @@ struct ToggleProfile { enabled: bool }
 async fn admin_profile_toggle(State(st): State<AppState>, Path(id): Path<i64>,
     Json(body): Json<ToggleProfile>) -> ApiResult
 {
-    sqlx::query("UPDATE profiles SET enabled = ? WHERE id = ?")
+    sqlx::query("UPDATE profiles SET enabled = $1 WHERE id = $2")
         .bind(body.enabled as i64).bind(id).execute(&st.pool).await.map_err(db_err)?;
     if !body.enabled {
-        let _ = sqlx::query("DELETE FROM sessions WHERE profile_id = ?")
+        let _ = sqlx::query("DELETE FROM sessions WHERE profile_id = $1")
             .bind(id).execute(&st.pool).await;
     }
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -1109,7 +1306,7 @@ async fn admin_profile_toggle(State(st): State<AppState>, Path(id): Path<i64>,
 
 // ---------- startup ----------
 
-async fn seed_demo(pool: &SqlitePool) -> anyhow::Result<()> {
+async fn seed_demo(pool: &Pool) -> anyhow::Result<()> {
     let existing: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM profiles WHERE janus_sub LIKE 'demo-%'",
     ).fetch_one(pool).await?;
@@ -1120,7 +1317,7 @@ async fn seed_demo(pool: &SqlitePool) -> anyhow::Result<()> {
     let pin_hash = hash_pin("1234")?;
     let student_id: i64 = sqlx::query_scalar(
         "INSERT INTO profiles (janus_sub, display_name, avatar, kind, pin_hash, created_at) \
-         VALUES ('demo-student', 'Demo Student', '🦊', 'student', ?, ?) RETURNING id",
+         VALUES ('demo-student', 'Demo Student', '🦊', 'student', $1, $2) RETURNING id",
     ).bind(pin_hash).bind(t).fetch_one(pool).await?;
     for (sub, name, kind) in [
         ("demo-parent", "Demo Parent", "parent"),
@@ -1129,16 +1326,16 @@ async fn seed_demo(pool: &SqlitePool) -> anyhow::Result<()> {
         ("demo-site", "Demo Site Admin", "site_admin"),
     ] {
         sqlx::query(
-            "INSERT INTO profiles (janus_sub, display_name, kind, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO profiles (janus_sub, display_name, kind, created_at) VALUES ($1, $2, $3, $4)",
         ).bind(sub).bind(name).bind(kind).bind(t).execute(pool).await?;
     }
-    sqlx::query("INSERT INTO parent_links (parent_sub, student_id) VALUES ('demo-parent', ?)")
+    sqlx::query("INSERT INTO parent_links (parent_sub, student_id) VALUES ('demo-parent', $1)")
         .bind(student_id).execute(pool).await?;
     sqlx::query(
         "INSERT INTO teacher_links (teacher_sub, student_id, class_name) \
-         VALUES ('demo-teacher', ?, 'Demo Class')",
+         VALUES ('demo-teacher', $1, 'Demo Class')",
     ).bind(student_id).execute(pool).await?;
-    sqlx::query("INSERT OR IGNORE INTO goals (student_id) VALUES (?)")
+    sqlx::query("INSERT INTO goals (student_id) VALUES ($1) ON CONFLICT(student_id) DO NOTHING")
         .bind(student_id).execute(pool).await?;
     for (name, price, cooldown) in [
         ("Pick Friday's movie", 100, 7),
@@ -1148,27 +1345,176 @@ async fn seed_demo(pool: &SqlitePool) -> anyhow::Result<()> {
     ] {
         sqlx::query(
             "INSERT INTO rewards (parent_sub, student_id, name, price, cooldown_days, created_at) \
-             VALUES ('demo-parent', ?, ?, ?, ?, ?)",
+             VALUES ('demo-parent', $1, $2, $3, $4, $5)",
         ).bind(student_id).bind(name).bind(price).bind(cooldown).bind(t)
         .execute(pool).await?;
     }
     sqlx::query(
         "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at) \
-         VALUES (?, 'number-bonds-20', 'demo-parent', 'Warm up with these!', ?)",
+         VALUES ($1, 'number-bonds-20', 'demo-parent', 'Warm up with these!', $2)",
     ).bind(student_id).bind(t).execute(pool).await?;
     println!("seed: demo accounts created (student PIN 1234; parent/teacher/admin demo logins)");
     Ok(())
 }
 
+// ---------- CLI twin of the backend wizard ----------
+//
+// `basecamp test-db|migrate-db --to <url> [--schema <name>]
+// [--wipe] [--verbose]` — the headless path (Kubernetes job,
+// shell on the host) running exactly the Settings wizard's code
+// (src/backend.rs). Hand-rolled parsing, matching the siblings:
+// two verbs, no nested flags worth a dependency.
+
+fn parse_to_url(args: &[String]) -> anyhow::Result<String> {
+    let mut url = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to" => {
+                url = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--schema" => i += 2,
+            "--wipe" | "--verbose" => i += 1,
+            other => anyhow::bail!("unknown argument: {other}"),
+        }
+    }
+    url.ok_or_else(|| {
+        anyhow::anyhow!(
+            "usage: basecamp test-db|migrate-db --to <url> [--schema <name>] [--wipe] [--verbose]"
+        )
+    })
+}
+
+fn parse_schema(args: &[String]) -> String {
+    args.windows(2)
+        .find(|w| w[0] == "--schema")
+        .map(|w| w[1].clone())
+        .unwrap_or_default()
+}
+
+async fn test_db_cli(args: &[String]) -> anyhow::Result<i32> {
+    let verbose = args.iter().any(|a| a == "--verbose");
+    let target = backend::target_from_url_schema(&parse_to_url(args)?, &parse_schema(args))?;
+    match backend::test_connect(&target).await {
+        Ok(probe) => {
+            println!("connection OK: {}", probe.target_display);
+            if !probe.schema.is_empty() {
+                println!("schema: {}", probe.schema);
+            }
+            println!(
+                "existing tables in target: {}",
+                if probe.tables.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    probe.tables.join(", ")
+                }
+            );
+            for warning in &probe.warnings {
+                println!("warning: {warning}");
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("connection FAILED: {} ({})", target.display, e.message);
+            if verbose {
+                // Sanitized when categorized: no password, no
+                // credential-bearing URL.
+                eprintln!("detail: {}", e.detail);
+            }
+            Ok(1)
+        }
+    }
+}
+
+async fn migrate_db_cli(args: &[String]) -> anyhow::Result<i32> {
+    let wipe = args.iter().any(|a| a == "--wipe");
+    let verbose = args.iter().any(|a| a == "--verbose");
+    let target = backend::target_from_url_schema(&parse_to_url(args)?, &parse_schema(args))?;
+    let config = db::DbConfig::from_env();
+    let current = backend::target_from_url_schema(&config.database_url, &config.db_schema)?;
+    eprintln!(
+        "migrating {} -> {}{}",
+        current.display,
+        target.display,
+        if wipe { " (WIPE target first)" } else { "" }
+    );
+    eprintln!("note: stop the Basecamp server first; the CLI cannot pause a running server.");
+    let pool = db::connect(&config).await?;
+    match backend::migrate(&pool, &current, &target, wipe).await {
+        Ok(report) => {
+            for count in &report.counts {
+                println!("  {:<22} {} rows", count.table, count.rows);
+            }
+            println!("Database migration complete.");
+            println!(
+                "Sessions were not migrated: everyone logs in again. \
+                 Student PINs did migrate and keep working."
+            );
+            println!(
+                "Keep DATA_DIR ({}): seed + overlay files live there, not in the database.",
+                std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into())
+            );
+            println!("Please update your environment to:");
+            for line in target.env_assignment().lines() {
+                println!("  {line}");
+            }
+            println!("then restart Basecamp. The old database is untouched as a fallback.");
+            Ok(0)
+        }
+        Err(e) => {
+            eprintln!("migration FAILED: {}", e.message);
+            if verbose {
+                eprintln!("detail: {}", e.detail);
+            }
+            Ok(1)
+        }
+    }
+}
+
+fn print_help() {
+    println!("usage: basecamp                 serve the API");
+    println!("       basecamp test-db --to <url> [--schema <name>] [--verbose]");
+    println!("       basecamp migrate-db --to <url> [--schema <name>] [--wipe] [--verbose]");
+    println!("                                copy all data to a new backend (SQLite/PostgreSQL);");
+    println!("                                sessions do not migrate, student PINs do. Stop the");
+    println!("                                server first, then update DATABASE_URL");
+    println!("                                (+ BASECAMP_DB_SCHEMA) in your environment and");
+    println!("                                restart — Basecamp never writes .env (it may be");
+    println!("                                a Helm secret).");
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "sqlite://basecamp.db?mode=rwc".into());
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect(&database_url).await?;
-    sqlx::migrate!("./migrations/sqlite").run(&pool).await?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let code = match args[0].as_str() {
+            "test-db" => test_db_cli(&args[1..]).await?,
+            "migrate-db" => migrate_db_cli(&args[1..]).await?,
+            "help" | "--help" | "-h" => {
+                print_help();
+                0
+            }
+            other => anyhow::bail!(
+                "unknown command '{other}' (try: test-db, migrate-db, help)"
+            ),
+        };
+        std::process::exit(code);
+    }
+    // Backend selection: DATABASE_URL picks SQLite vs Postgres,
+    // BASECAMP_DB_SCHEMA a dedicated schema in a shared Postgres.
+    // db::connect runs the matching embedded migrations.
+    let db_config = db::DbConfig::from_env();
+    let pool = db::connect(&db_config).await?;
+    println!(
+        "database: {}",
+        backend::target_from_url_schema(&db_config.database_url, &db_config.db_schema)
+            .map(|t| t.display)
+            .unwrap_or_else(|_| "unknown".into())
+    );
+    // First run only, either backend: seed + overlay into an empty
+    // database; later boots never reload over live data.
     seed::seed_if_empty(&pool).await?;
 
     let config = AuthConfig::from_env()?;
@@ -1188,14 +1534,16 @@ async fn main() -> anyhow::Result<()> {
                 None => {
                     let s = auth::random_token();
                     let _ = sqlx::query(
-                        "INSERT OR IGNORE INTO settings (key, value) VALUES ('item_secret', ?)",
+                        "INSERT INTO settings (key, value) VALUES ('item_secret', $1) \
+                         ON CONFLICT(key) DO NOTHING",
                     ).bind(&s).execute(&pool).await;
                     s
                 }
             }
         }
     };
-    let auth_state = AuthState::new(pool.clone(), config);
+    let auth_state = AuthState::new(pool.clone(), config, secret.clone());
+    let backend_state = backend::BackendState::new(pool.clone(), db_config);
     let state = AppState { pool, auth: auth_state.clone(), secret };
 
     let app = Router::new()
@@ -1226,10 +1574,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/parent/rewards/{id}", put(parent_reward_update).delete(parent_reward_delete))
         .route("/api/parent/redemptions/{id}/decide", post(parent_redemption_decide))
         .route("/api/parent/students", post(parent_create_student))
+        .route("/api/parent/unlinked-students", get(unlinked_students))
         .route("/api/parent/reset-pin", post(parent_reset_pin))
         .route("/api/teacher/roster", get(teacher_roster))
         .route("/api/teacher/assign", post(teacher_assign))
         .route("/api/teacher/students", post(teacher_create_student))
+        .route("/api/teacher/unlinked-students", get(unlinked_students))
+        .route("/api/teacher/reset-pin", post(teacher_reset_pin))
         .route("/api/content/skills/{slug}", put(content_skill_update))
         .route("/api/content/words", get(content_words).post(content_word_add))
         .route("/api/content/reload", post(content_reload))
@@ -1238,12 +1589,27 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/admin/profiles/{id}", post(admin_profile_toggle))
         .with_state(state)
         .merge(auth::auth_routes().with_state(auth_state.clone()))
-        .layer(middleware::from_fn_with_state(auth_state, auth::auth_middleware));
+        // Settings database-backend wizard; handlers gate
+        // themselves to site_admin (see backend.rs header).
+        .merge(backend::backend_routes().with_state(backend_state.clone()))
+        .layer(middleware::from_fn_with_state(auth_state, auth::auth_middleware))
+        // Outermost: during a backend migration, writes get a
+        // clear 503 before auth/session work touches the source.
+        .layer(middleware::from_fn_with_state(
+            backend_state.maintenance.clone(),
+            backend::maintenance_guard,
+        ));
 
     let bind = std::env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     println!("basecamp listening on {bind} (mode: {})",
         if janus { "janus" } else { "standalone/demo" });
-    axum::serve(listener, app).await?;
+    // ConnectInfo gives the wizard handlers the TCP peer for
+    // attempt rate limiting.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
