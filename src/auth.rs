@@ -46,6 +46,15 @@ pub const ROLE_CONTENT: &str = "content_admin";
 pub const ROLE_SITE: &str = "site_admin";
 pub const ALL_ROLES: [&str; 5] = [ROLE_STUDENT, ROLE_PARENT, ROLE_TEACHER, ROLE_CONTENT, ROLE_SITE];
 
+/// Placeholder subs for student profiles created before their
+/// Janus account exists/is linked ("create profile, link
+/// later", invite placeholders). PIN login fail-closes for
+/// these in Janus mode until the profile is bound to a real
+/// Janus sub holding the student role.
+pub fn is_placeholder_sub(sub: &str) -> bool {
+    sub.starts_with("local-") || sub.starts_with("invite-") || sub.starts_with("demo-")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthMode {
     Standalone,

@@ -139,7 +139,9 @@ Two workflows:
   → classroom (description, Google Classroom link, floor, room
   number, student roster) → student (parents + coverage). Add
   student opens an add/edit view with Student | Parent left tabs:
-  pick a waiting Janus student, create a profile, or invite by
+  pick a waiting Janus student, create a profile (Janus account
+  linked later from Edit student → Janus account; the PIN starts
+  working once linked and granted `student`), or invite by
   Janus username or email; then add the parent the same three
   ways. When the parent logs in, their child is already there.
   Levels are hash deep-links (`#teacher/classroom/3/student/7`).

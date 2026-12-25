@@ -268,7 +268,7 @@ async fn login_pin(State(st): State<AppState>, headers: HeaderMap, Json(req): Js
     // session ends and back-channel logout kills PIN sessions.
     // When a grant-status API exists, revalidate here.
     if st.auth.is_janus() {
-        if sub.starts_with("demo-") || sub.starts_with("local-") {
+        if auth::is_placeholder_sub(&sub) {
             return err(StatusCode::FORBIDDEN,
                 "this profile is not linked to a Janus account").into_response();
         }
@@ -973,13 +973,19 @@ async fn create_student(st: &AppState, user: &CurrentUser, headers: &HeaderMap,
     let janus_sub = body.janus_sub.clone()
         .map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let sub = if st.auth.is_janus() {
-        // In Janus mode the student must already exist in Janus
-        // (grant the student role there, then link by sub — the
-        // unlinked-students picker lists who is waiting).
-        // Provisioning a Janus user from here is not wired yet.
-        // No sub, or a demo/local sub, fails closed.
+        // Janus mode, two shapes: a real Janus sub (pick-existing
+        // path), or no sub at all ("create profile, link later")
+        // which mints a placeholder profile like an invite does.
+        // The placeholder's PIN fail-closes at login until the
+        // profile is bound to a Janus account holding the
+        // student role (link-student endpoint / invite claim) —
+        // creating the tombstone first must not be blocked on
+        // Janus account provisioning. An explicitly supplied
+        // demo/local/invite sub is refused: placeholders are
+        // minted here, never chosen by the caller.
         match janus_sub {
-            Some(sub) if !sub.starts_with("demo-") && !sub.starts_with("local-") => {
+            None => format!("local-student-{}", &auth::random_token()[..12]),
+            Some(sub) if !auth::is_placeholder_sub(&sub) => {
                 // If we already have a local record for this sub
                 // and it lacks the student grant, refuse now
                 // rather than mint a profile whose PIN can never
@@ -1001,8 +1007,8 @@ async fn create_student(st: &AppState, user: &CurrentUser, headers: &HeaderMap,
                 }
                 sub
             }
-            _ => return err(StatusCode::BAD_REQUEST,
-                "Janus mode needs the student's Janus sub (grant the student role in Janus first)")
+            Some(_) => return err(StatusCode::BAD_REQUEST,
+                "that is not a Janus account id — pick a waiting Janus student, or create the profile and link later")
                 .into_response(),
         }
     } else {
@@ -1074,6 +1080,7 @@ async fn create_student(st: &AppState, user: &CurrentUser, headers: &HeaderMap,
     ).bind(id).execute(&st.pool).await;
     let mut resp = Json(serde_json::json!({
         "ok": true, "id": id, "janus_sub": sub, "updated": updated,
+        "linked": !auth::is_placeholder_sub(&sub),
     })).into_response();
     resp.headers_mut().append(header::SET_COOKIE,
         auth::remember_cookie(&st.auth, &auth::remembered_ids(&st.auth, headers), id)
@@ -1594,6 +1601,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/teacher/classrooms/{id}/students/{student_id}", delete(people::roster_remove))
         .route("/api/people/parents", get(people::known_parents))
         .route("/api/people/link-parent", post(people::link_parent))
+        .route("/api/people/link-student", post(people::link_student))
         .route("/api/people/unlink-parent", post(people::unlink_parent))
         .route("/api/people/invite", post(people::create_invite))
         .route("/api/people/invites", get(people::list_invites))

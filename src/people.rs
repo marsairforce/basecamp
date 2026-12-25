@@ -193,13 +193,13 @@ pub async fn classroom_detail(State(st): State<AppState>,
     let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     };
-    let kids: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT p.id, p.display_name, p.avatar FROM classroom_students cs \
+    let kids: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT p.id, p.display_name, p.avatar, p.janus_sub FROM classroom_students cs \
          JOIN profiles p ON p.id = cs.student_id \
          WHERE cs.classroom_id = $1 ORDER BY p.display_name")
         .bind(id).fetch_all(&st.pool).await.unwrap_or_default();
     let mut students = Vec::new();
-    for (sid, display_name, avatar) in kids {
+    for (sid, display_name, avatar, janus_sub) in kids {
         let parents: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT pl.parent_sub, COALESCE(u.username, ''), COALESCE(u.display_name, '') \
              FROM parent_links pl LEFT JOIN app_users u ON u.sub = pl.parent_sub \
@@ -207,6 +207,7 @@ pub async fn classroom_detail(State(st): State<AppState>,
             .bind(sid).fetch_all(&st.pool).await.unwrap_or_default();
         students.push(serde_json::json!({
             "id": sid, "display_name": display_name, "avatar": avatar,
+            "janus_linked": !auth::is_placeholder_sub(&janus_sub),
             "parents": parents.iter().map(|p| serde_json::json!({
                 "sub": p.0, "username": p.1, "display_name": p.2 })).collect::<Vec<_>>(),
         }));
@@ -332,6 +333,84 @@ pub async fn unlink_parent(State(st): State<AppState>,
         .bind(b.parent_sub.trim()).bind(b.student_id)
         .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Bind a placeholder student profile to a real Janus sub.
+/// Shared by invite claim and the manual "link later" endpoint.
+/// Refuses when the profile is already bound elsewhere; an
+/// auto-created profile for the target sub (first Janus login,
+/// no PIN) is folded away, but one carrying a PIN is a real
+/// second profile and refuses rather than silently merging.
+pub async fn bind_student_sub(pool: &crate::db::Pool, student_id: i64, sub: &str)
+    -> Result<(), String> {
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT janus_sub FROM profiles WHERE id = $1 AND kind = 'student'")
+        .bind(student_id).fetch_optional(pool).await.ok().flatten();
+    match current.as_deref() {
+        Some(c) if c == sub => Ok(()),
+        Some(c) if auth::is_placeholder_sub(c) => {
+            let other: Option<(i64, Option<String>)> = sqlx::query_as(
+                "SELECT id, pin_hash FROM profiles WHERE janus_sub = $1")
+                .bind(sub).fetch_optional(pool).await.ok().flatten();
+            if let Some((other_id, pin_hash)) = other {
+                if other_id != student_id {
+                    if pin_hash.is_some() {
+                        return Err("that Janus account already has its own \
+                                    student profile with a PIN".into());
+                    }
+                    let _ = sqlx::query(
+                        "UPDATE sessions SET profile_id = $1 WHERE profile_id = $2")
+                        .bind(student_id).bind(other_id).execute(pool).await;
+                    sqlx::query("DELETE FROM profiles WHERE id = $1")
+                        .bind(other_id).execute(pool).await
+                        .map_err(|e| format!("{e}"))?;
+                }
+            }
+            sqlx::query("UPDATE profiles SET janus_sub = $1 WHERE id = $2")
+                .bind(sub).bind(student_id).execute(pool).await
+                .map_err(|e| format!("{e}"))?;
+            Ok(())
+        }
+        Some(_) => Err("that student profile is already bound to another Janus account".into()),
+        None => Err("student profile no longer exists".into()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LinkStudentBody { student_id: i64, janus_sub: String }
+
+/// "Link later": bind a created-first student profile to the
+/// Janus account once it exists (student role granted there).
+/// Scoped like parent linking: teacher roster / own child /
+/// site admin. If we have a local record for the sub it must
+/// already hold the student role, same as create-student.
+pub async fn link_student(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<LinkStudentBody>) -> ApiResult {
+    if !can_manage_student(&st, &u, b.student_id).await {
+        return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+    }
+    let sub = b.janus_sub.trim().to_string();
+    if sub.is_empty() || auth::is_placeholder_sub(&sub) {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "pick a waiting Janus student or paste their Janus account id"));
+    }
+    if st.auth.is_janus() {
+        let roles_json: Option<String> = sqlx::query_scalar(
+            "SELECT roles_json FROM app_users WHERE sub = $1")
+            .bind(&sub).fetch_optional(&st.pool).await.ok().flatten();
+        if let Some(rj) = roles_json {
+            let granted = auth::normalize_roles(
+                &serde_json::from_str::<Vec<String>>(&rj).unwrap_or_default())
+                .iter().any(|r| r == auth::ROLE_STUDENT);
+            if !granted {
+                return Err(err(StatusCode::FORBIDDEN,
+                    "that Janus user does not have the student role yet"));
+            }
+        }
+    }
+    bind_student_sub(&st.pool, b.student_id, &sub).await
+        .map_err(|e| err(StatusCode::CONFLICT, &e))?;
+    Ok(Json(serde_json::json!({ "ok": true, "linked": true })))
 }
 
 // ---------- invites ----------
@@ -525,36 +604,7 @@ async fn apply_invite(pool: &crate::db::Pool, role: &str,
         }
         "student" => {
             if let Some(sid) = student_id {
-                let current: Option<String> = sqlx::query_scalar(
-                    "SELECT janus_sub FROM profiles WHERE id = $1")
-                    .bind(sid).fetch_optional(pool).await.ok().flatten();
-                match current.as_deref() {
-                    Some(c) if c == sub => {}
-                    Some(c) if c.starts_with("invite-") || c.starts_with("local-") => {
-                        // If the claimer already has an auto-created
-                        // profile (first Janus login), it must go
-                        // before the placeholder can take the sub.
-                        let other: Option<i64> = sqlx::query_scalar(
-                            "SELECT id FROM profiles WHERE janus_sub = $1")
-                            .bind(sub).fetch_optional(pool).await.ok().flatten();
-                        if let Some(other_id) = other {
-                            if other_id != sid {
-                                let _ = sqlx::query(
-                                    "UPDATE sessions SET profile_id = $1 WHERE profile_id = $2")
-                                    .bind(sid).bind(other_id).execute(pool).await;
-                                sqlx::query("DELETE FROM profiles WHERE id = $1")
-                                    .bind(other_id).execute(pool).await
-                                    .map_err(|e| format!("{e}"))?;
-                            }
-                        }
-                        sqlx::query("UPDATE profiles SET janus_sub = $1 WHERE id = $2")
-                            .bind(sub).bind(sid).execute(pool).await
-                            .map_err(|e| format!("{e}"))?;
-                    }
-                    Some(_) => return Err(
-                        "that student profile is already bound to another Janus account".into()),
-                    None => return Err("student profile no longer exists".into()),
-                }
+                bind_student_sub(pool, sid, sub).await?;
                 if let Some(cid) = classroom_id {
                     let _ = sqlx::query("INSERT INTO classroom_students \
                         (classroom_id, student_id) VALUES ($1, $2) \
@@ -726,6 +776,34 @@ mod tests {
         assert_eq!(claim_matching_invites(&pool, "sub-dad", "dad",
             "dad@example.ca", true).await.unwrap(), 0);
     }
+    #[tokio::test]
+    async fn placeholder_student_binds_later_and_bound_refuses() {
+        // Regression: "create profile" in Janus mode mints a
+        // local- placeholder (Bowser, 2026-12-25); linking the
+        // Janus account afterwards must bind that same profile,
+        // and a second bind to a different account must refuse.
+        let pool = test_pool().await;
+        let sid = seed_student(&pool, "local-student-abc123").await;
+        bind_student_sub(&pool, sid, "sub-bowser").await.unwrap();
+        let bound: String = sqlx::query_scalar(
+            "SELECT janus_sub FROM profiles WHERE id = $1")
+            .bind(sid).fetch_one(&pool).await.unwrap();
+        assert_eq!(bound, "sub-bowser");
+        bind_student_sub(&pool, sid, "sub-bowser").await.unwrap();
+        assert!(bind_student_sub(&pool, sid, "sub-other").await.is_err());
+        let sid2 = seed_student(&pool, "invite-def").await;
+        seed_student(&pool, "sub-auto").await;
+        bind_student_sub(&pool, sid2, "sub-auto").await.unwrap();
+        let sid3 = seed_student(&pool, "local-student-ghi").await;
+        let other = seed_student(&pool, "sub-has-pin").await;
+        sqlx::query("UPDATE profiles SET pin_hash = 'h' WHERE id = $1")
+            .bind(other).execute(&pool).await.unwrap();
+        assert!(bind_student_sub(&pool, sid3, "sub-has-pin").await.is_err());
+        assert!(auth::is_placeholder_sub("local-student-abc123"));
+        assert!(auth::is_placeholder_sub("invite-def"));
+        assert!(!auth::is_placeholder_sub("sub-bowser"));
+    }
+
     #[test]
     fn classroom_url_only_http_with_host() {
         assert!(valid_classroom_url(""));

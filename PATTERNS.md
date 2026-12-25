@@ -157,7 +157,12 @@ match, or token link (single-use, 14-day expiry, revocable).
 Unverified email never auto-claims. Student invites create the
 placeholder profile (`invite-…` sub) up front so PIN/roster exist;
 claim rebinds it to the real sub, deleting the auto-created login
-profile. Janus cannot grant roles for us yet (API keys are
+profile. "Create profile" in Janus mode is the same shape without
+the invite (`local-student-…` placeholder, PIN fail-closed) and
+binds later via Edit student → Janus account
+(`POST /api/people/link-student`, shared `bind_student_sub`);
+creating the tombstone must never be blocked on Janus account
+provisioning (Bowser bug, 2026-12-25). Janus cannot grant roles for us yet (API keys are
 introspection credentials; no provisioning API; signup is Phase 2
 design), so claim applies the association and reports
 `janus_grant: "manual"` — the seam is `grant_role_via_janus`.

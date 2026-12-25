@@ -68,6 +68,7 @@
 	let classroomForm = $state({ name: '', description: '',
 		google_classroom_url: '', floor: '', room_number: '' });
 	let editStudentForm = $state({ display_name: '', avatar: '🦊' });
+	let linkStudentSub = $state(''); // Janus account to bind (link later)
 	let rosterAddId = $state(0); // existing roster student to add
 	let rosterStudentId = $state(0); // selected student in detail
 	let classStudentPath = $state<'unlinked' | 'create' | 'username' | 'email'>('unlinked');
@@ -270,7 +271,14 @@
 
 	async function guard(fn: () => Promise<void>) {
 		error = ''; notice = '';
-		try { await fn(); } catch (e: any) { error = e.message; }
+		try { await fn(); } catch (e: any) {
+			error = e.message;
+			// The error panel sits at the top of the page; a
+			// failure deep in a form must not read as silence.
+			await tick();
+			document.getElementById('page-error')
+				?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		}
 	}
 
 	// ----- logins -----
@@ -465,9 +473,11 @@
 	}
 	async function addStudent(role: 'parent' | 'teacher') {
 		await guard(async () => {
-			await post(`/api/${role}/students`, newStudent);
+			const r = await post(`/api/${role}/students`, newStudent);
 			newStudent = { display_name: '', avatar: '🦊', pin: '', janus_sub: '' };
-			notice = 'Student saved. They can log in with their PIN on this device (it is now remembered here).';
+			notice = r.linked === false && auth.me?.mode === 'janus'
+				? 'Student saved. Link their Janus account (grant the student role there first) before the PIN can log in.'
+				: 'Student saved. They can log in with their PIN on this device (it is now remembered here).';
 			if (role === 'parent') await loadParent(); else await loadTeacher();
 		});
 	}
@@ -688,7 +698,9 @@
 					{ student_id: sid });
 				msg = classStudentPath === 'unlinked'
 					? 'Student linked and added to the classroom. Now add their parents.'
-					: 'Student created and added to the classroom. Now add their parents.';
+					: r.linked === false && auth.me?.mode === 'janus'
+						? 'Student created and added to the classroom. Their PIN starts working once you link a Janus account (Edit → Student). Now add their parents.'
+						: 'Student created and added to the classroom. Now add their parents.';
 			} else {
 				if (classStudentPath === 'username' && !f.username.trim())
 					throw new Error('Username is required for a username invite.');
@@ -711,6 +723,18 @@
 			await fetchClassroom(classroom.id);
 			notice = msg;
 			if (sid) goTeacher(`${studentHash(sid)}/edit/parent`);
+		});
+	}
+	async function linkStudentJanus() {
+		await guard(async () => {
+			if (!linkStudentSub.trim())
+				throw new Error('Pick a waiting Janus student or paste their Janus account id.');
+			await post('/api/people/link-student',
+				{ student_id: rosterStudentId, janus_sub: linkStudentSub.trim() });
+			linkStudentSub = '';
+			await loadTeacherData();
+			await fetchClassroom(classroom.id);
+			notice = 'Janus account linked — their PIN can log in once the student role is granted in Janus.';
 		});
 	}
 	async function saveStudentProfile() {
@@ -935,7 +959,7 @@
 	);
 </script>
 
-{#if error}<p class="error panel">{error}</p>{/if}
+{#if error}<p class="error panel" id="page-error" role="alert">{error}</p>{/if}
 {#if notice}<p class="good panel">{notice}</p>{/if}
 
 {#if pendingInvite}
@@ -1452,7 +1476,8 @@
 							</select>
 						</label>
 					{/if}
-					<label>…or Janus sub (grant student role there first)
+					<label>…or Janus sub (optional — leave blank to create
+						the profile now and link later)
 						<input bind:value={newStudent.janus_sub} /></label>
 				</div>
 			{/if}
@@ -1681,6 +1706,34 @@
 							<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
 							<button onclick={() => doResetPin('teacher')}>Reset</button>
 						</div>
+						<h3>Janus account</h3>
+						{#if rosterStudent.janus_linked}
+							<p><span class="chip">linked</span>
+								<span class="muted">This profile is bound to a Janus account.</span></p>
+						{:else if auth.me?.mode === 'janus'}
+							<p class="muted">Not linked yet — the PIN cannot log in
+								until this profile is bound to a Janus account
+								holding the student role.</p>
+							<div class="edit-form">
+								{#if unlinked.length}
+									<label>Janus student waiting to be linked
+										<select bind:value={linkStudentSub}>
+											<option value="">Pick a Janus student…</option>
+											{#each unlinked as u}
+												<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+											{/each}
+										</select>
+									</label>
+								{/if}
+								<label>…or Janus account id
+									<input bind:value={linkStudentSub} /></label>
+							</div>
+							<div class="row">
+								<button class="primary" onclick={linkStudentJanus}>Link Janus account</button>
+							</div>
+						{:else}
+							<p class="muted">Standalone mode — no Janus account needed.</p>
+						{/if}
 					{:else}
 						<h2>Add a student to {classroom.name}</h2>
 						<h3 class="form-section">Student details</h3>
@@ -1725,9 +1778,10 @@
 							{:else if classStudentPath === 'email'}
 								<label>Email <input type="email" bind:value={classStudentForm.email} /></label>
 							{:else}
-								<p class="muted">Creates the profile now, with the PIN
-									above for shared-device login. Link a Janus account
-									later from the student page.</p>
+								<p class="muted">Creates the profile now and enrols
+									them here. {auth.me?.mode === 'janus'
+										? 'Link their Janus account later from the student page (Edit → Student); until then the PIN above cannot log in yet.'
+										: 'The PIN above works for shared-device login straight away.'}</p>
 							{/if}
 						</div>
 						{#if classStudentPath === 'username' || classStudentPath === 'email'}
