@@ -71,3 +71,5 @@ tr.clickable:hover { background: var(--panel-2); cursor: pointer; }
 	body { font-size: 16px; }
 	.panel { padding: 0.85rem; }
 }
+
+.table-scroll { overflow-x: auto; }
