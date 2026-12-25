@@ -1618,7 +1618,13 @@
 		</div>
 
 	{:else if teacherLevel === 'student' && classroom && rosterStudent}
-		<h1>{rosterStudent.avatar} {rosterStudent.display_name}</h1>
+		<!-- Read-only detail: all editing lives in the left-tab editor
+		     (Student | Parents), reached by the one Edit action. -->
+		<div class="row" style="justify-content:space-between;align-items:center">
+			<h1>{rosterStudent.avatar} {rosterStudent.display_name}</h1>
+			<button class="primary" onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit`)}>
+				Edit student</button>
+		</div>
 		<div class="panel">
 			<h2>Parents</h2>
 			{#if rosterStudent.parents?.length}
@@ -1634,12 +1640,6 @@
 			{:else}
 				<p class="muted">No parent linked yet.</p>
 			{/if}
-			<p class="row">
-				<button class="primary" onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit`)}>
-					Edit student</button>
-				<button onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit/parent`)}>
-					Add / edit parents</button>
-			</p>
 		</div>
 		{#if child && child.id === rosterStudentId}
 			<div class="panel">
@@ -1658,6 +1658,9 @@
 						{/each}
 					</tbody>
 				</table>
+			</div>
+			<div class="panel">
+				<h2>Actions</h2>
 				<h3>Reset PIN</h3>
 				<div class="row">
 					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
