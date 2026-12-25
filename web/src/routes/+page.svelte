@@ -2,6 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { api, post, put } from '../lib/api';
 	import { auth, refreshMe, hasRole } from '../lib/auth.svelte';
+	import AvatarPicker from '../lib/AvatarPicker.svelte';
 
 	let view = $state('home');
 	let error = $state('');
@@ -1399,7 +1400,7 @@
 		{#if parentChildPath === 'create'}
 			<div class="row">
 				<input placeholder="Name" bind:value={newStudent.display_name} />
-				<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
+				<AvatarPicker bind:value={newStudent.avatar} />
 				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
 				{#if auth.me?.mode === 'janus'}
 					{#if unlinked.length}
@@ -1625,7 +1626,7 @@
 						<h2>Student</h2>
 						<div class="edit-form">
 							<label>Display name <input bind:value={editStudentForm.display_name} /></label>
-							<label>Avatar emoji <input bind:value={editStudentForm.avatar} /></label>
+							<label>Avatar <AvatarPicker bind:value={editStudentForm.avatar} /></label>
 						</div>
 						<div class="row">
 							<button class="primary" onclick={saveStudentProfile}>Save student</button>
@@ -1650,7 +1651,7 @@
 						</div>
 						<div class="edit-form">
 							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
-							<label>Avatar emoji <input bind:value={classStudentForm.avatar} /></label>
+							<label>Avatar <AvatarPicker bind:value={classStudentForm.avatar} /></label>
 							{#if classStudentPath === 'unlinked'}
 								<label>Janus student waiting to be linked
 									{#if unlinked.length}
