@@ -85,8 +85,10 @@
 	let lastInvite = $state<any>(null);
 	let inviteCopied = $state(false);
 	let parentChildPath = $state<'create' | 'username' | 'email'>('create');
-	let parentInviteForm = $state(
-		{ display_name: '', username: '', email: '', pin: '' });
+	// Invite-only fields; the common student details (name,
+	// avatar, PIN) live in newStudent above, shared by every
+	// add-a-child mode so switching modes keeps what was typed.
+	let parentInviteForm = $state({ username: '', email: '' });
 
 	// Invite claim: ?invite=TOKEN is stashed in sessionStorage and
 	// stripped from the URL on load, so it survives the Janus
@@ -691,6 +693,7 @@
 					username: classStudentPath === 'username' ? f.username.trim() : undefined,
 					email: classStudentPath === 'email' ? f.email.trim() : undefined,
 					display_name: f.display_name.trim(),
+					avatar: f.avatar.trim() || '🦊',
 					classroom_id: classroom.id,
 					pin: f.pin
 				});
@@ -763,8 +766,8 @@
 	async function inviteChild() {
 		await guard(async () => {
 			const f = parentInviteForm;
-			if (!f.display_name.trim()) throw new Error('Display name is required.');
-			if (!f.pin) throw new Error('Set a PIN (4+ digits) so they can log in on a shared device.');
+			if (!newStudent.display_name.trim()) throw new Error('Display name is required.');
+			if (!newStudent.pin) throw new Error('Set a PIN (4+ digits) so they can log in on a shared device.');
 			if (parentChildPath === 'username' && !f.username.trim())
 				throw new Error('Username is required for a username invite.');
 			if (parentChildPath === 'email' && !f.email.trim())
@@ -773,10 +776,12 @@
 				role: 'student',
 				username: parentChildPath === 'username' ? f.username.trim() : undefined,
 				email: parentChildPath === 'email' ? f.email.trim() : undefined,
-				display_name: f.display_name.trim(),
-				pin: f.pin
+				display_name: newStudent.display_name.trim(),
+				avatar: newStudent.avatar.trim() || '🦊',
+				pin: newStudent.pin
 			});
-			parentInviteForm = { display_name: '', username: '', email: '', pin: '' };
+			parentInviteForm = { username: '', email: '' };
+			newStudent = { display_name: '', avatar: '🦊', pin: '', janus_sub: '' };
 			notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
 		});
 	}
@@ -1390,6 +1395,14 @@
 	{/if}
 	<div class="panel">
 		<h2>Add a child</h2>
+		<h3 class="form-section">Student details</h3>
+		<div class="edit-form">
+			<label>Display name <input bind:value={newStudent.display_name} /></label>
+			<label>Avatar <AvatarPicker bind:value={newStudent.avatar} /></label>
+			<label>PIN (4+ digits)
+				<input inputmode="numeric" bind:value={newStudent.pin} /></label>
+		</div>
+		<h3 class="form-section form-divider">How they join</h3>
 		<SegmentedRadio name="parent-child-path" ariaLabel="How to add a child"
 			bind:value={parentChildPath}
 			options={[
@@ -1398,37 +1411,38 @@
 				{ value: 'email', label: 'Invite email' }
 			]} />
 		{#if parentChildPath === 'create'}
-			<div class="row">
-				<input placeholder="Name" bind:value={newStudent.display_name} />
-				<AvatarPicker bind:value={newStudent.avatar} />
-				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
-				{#if auth.me?.mode === 'janus'}
+			{#if auth.me?.mode === 'janus'}
+				<div class="edit-form">
 					{#if unlinked.length}
-						<select aria-label="Janus student waiting to be linked"
-							onchange={(e) => pickUnlinked(e.currentTarget.value)}>
-							<option value="">Pick a Janus student…</option>
-							{#each unlinked as u}
-								<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
-							{/each}
-						</select>
+						<label>Janus student waiting to be linked
+							<select onchange={(e) => pickUnlinked(e.currentTarget.value)}>
+								<option value="">Pick a Janus student…</option>
+								{#each unlinked as u}
+									<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+								{/each}
+							</select>
+						</label>
 					{/if}
-					<input placeholder="…or Janus sub (grant student role there first)" bind:value={newStudent.janus_sub} />
-				{/if}
+					<label>…or Janus sub (grant student role there first)
+						<input bind:value={newStudent.janus_sub} /></label>
+				</div>
+			{/if}
+			<div class="row">
 				<button class="primary" onclick={() => addStudent('parent')}>Create</button>
 			</div>
 		{:else}
+			<div class="edit-form">
+				{#if parentChildPath === 'username'}
+					<label>Janus username <input bind:value={parentInviteForm.username} /></label>
+				{:else}
+					<label>Email <input type="email" bind:value={parentInviteForm.email} /></label>
+				{/if}
+			</div>
 			<p class="muted">Creates an invite link to copy and send yourself
 				(Basecamp sends no email). When they claim it, the student
 				is linked to you; a Janus admin must still grant the
 				student role in Janus.</p>
 			<div class="row">
-				<input placeholder="Display name" bind:value={parentInviteForm.display_name} />
-				{#if parentChildPath === 'username'}
-					<input placeholder="Janus username" bind:value={parentInviteForm.username} />
-				{:else}
-					<input placeholder="Email" type="email" bind:value={parentInviteForm.email} />
-				{/if}
-				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={parentInviteForm.pin} />
 				<button class="primary" onclick={inviteChild}>Create invite link</button>
 			</div>
 		{/if}
@@ -1624,6 +1638,7 @@
 				<div class="panel" role="tabpanel" hidden={teacherTab !== 'student'}>
 					{#if teacherLevel === 'edit-student' && rosterStudent}
 						<h2>Student</h2>
+						<h3 class="form-section">Student details</h3>
 						<div class="edit-form">
 							<label>Display name <input bind:value={editStudentForm.display_name} /></label>
 							<label>Avatar <AvatarPicker bind:value={editStudentForm.avatar} /></label>
@@ -1639,6 +1654,14 @@
 						</div>
 					{:else}
 						<h2>Add a student to {classroom.name}</h2>
+						<h3 class="form-section">Student details</h3>
+						<div class="edit-form">
+							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
+							<label>Avatar <AvatarPicker bind:value={classStudentForm.avatar} /></label>
+							<label>PIN (4+ digits)
+								<input inputmode="numeric" bind:value={classStudentForm.pin} /></label>
+						</div>
+						<h3 class="form-section form-divider">How they join</h3>
 						<SegmentedRadio name="class-student-path" ariaLabel="How to add a student"
 							bind:value={classStudentPath}
 							options={[
@@ -1648,8 +1671,6 @@
 								{ value: 'email', label: 'Invite email' }
 							]} />
 						<div class="edit-form">
-							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
-							<label>Avatar <AvatarPicker bind:value={classStudentForm.avatar} /></label>
 							{#if classStudentPath === 'unlinked'}
 								<label>Janus student waiting to be linked
 									{#if unlinked.length}
@@ -1674,9 +1695,11 @@
 								<label>Janus username <input bind:value={classStudentForm.username} /></label>
 							{:else if classStudentPath === 'email'}
 								<label>Email <input type="email" bind:value={classStudentForm.email} /></label>
+							{:else}
+								<p class="muted">Creates the profile now, with the PIN
+									above for shared-device login. Link a Janus account
+									later from the student page.</p>
 							{/if}
-							<label>PIN (4+ digits)
-								<input inputmode="numeric" bind:value={classStudentForm.pin} /></label>
 						</div>
 						{#if classStudentPath === 'username' || classStudentPath === 'email'}
 							<p class="muted">You get a link to copy and send yourself
@@ -1716,7 +1739,7 @@
 						{:else}
 							<p class="muted">No parent linked yet.</p>
 						{/if}
-						<h3>Add a parent</h3>
+						<h3 class="form-section form-divider">Add a parent — how they join</h3>
 						<SegmentedRadio name="parent-path" ariaLabel="How to add a parent"
 							bind:value={parentPath}
 							options={[
@@ -1750,6 +1773,12 @@
 								{/if}
 							{/if}
 						</div>
+						{#if parentPath !== 'known'}
+							<p class="muted">You get a link to copy and send yourself
+								(Basecamp sends no email); claiming links them to
+								{rosterStudent.display_name}. A Janus admin must still
+								grant the parent role in Janus.</p>
+						{/if}
 						<div class="row">
 							<button class="primary" onclick={addParentToStudent}>
 								{parentPath === 'known' ? 'Link parent' : 'Create invite link'}</button>
@@ -2071,6 +2100,13 @@
 		font-size: 0.92rem; color: var(--muted);
 	}
 	.edit-form .wide { grid-column: 1 / -1; }
+	/* Add-person forms: common details first, then a ruled
+	   division, then how they join (mode + its variable field). */
+	.form-section { margin: 0.9rem 0 0.4rem; font-size: 1rem; }
+	.form-divider {
+		border-top: 1px solid var(--border);
+		padding-top: 0.9rem; margin-top: 1.1rem;
+	}
 	.secret {
 		white-space: pre-wrap; word-break: break-all;
 		border: 1px solid var(--border); border-radius: 8px;

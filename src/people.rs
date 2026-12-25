@@ -342,6 +342,7 @@ pub struct InviteBody {
     email: Option<String>,
     username: Option<String>,
     display_name: Option<String>,
+    avatar: Option<String>,
     student_id: Option<i64>,
     classroom_id: Option<i64>,
     pin: Option<String>,
@@ -423,10 +424,13 @@ pub async fn create_invite(State(st): State<AppState>,
                 let placeholder = format!("invite-{}", &auth::random_token()[..16]);
                 let pin_hash = hash_pin(&pin)
                     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
+                let avatar = b.avatar.clone().unwrap_or_default();
+                let avatar = if avatar.trim().is_empty() { "🦊" } else { avatar.trim() };
                 let sid: i64 = sqlx::query_scalar(
-                    "INSERT INTO profiles (janus_sub, display_name, kind, pin_hash, created_at) \
-                     VALUES ($1, $2, 'student', $3, $4) RETURNING id")
-                    .bind(&placeholder).bind(name.trim()).bind(&pin_hash).bind(auth::now())
+                    "INSERT INTO profiles (janus_sub, display_name, avatar, kind, pin_hash, created_at) \
+                     VALUES ($1, $2, $3, 'student', $4, $5) RETURNING id")
+                    .bind(&placeholder).bind(name.trim()).bind(avatar)
+                    .bind(&pin_hash).bind(auth::now())
                     .fetch_one(&st.pool).await.map_err(db_err)?;
                 let _ = sqlx::query("INSERT INTO goals (student_id) VALUES ($1) \
                     ON CONFLICT(student_id) DO NOTHING").bind(sid).execute(&st.pool).await;
