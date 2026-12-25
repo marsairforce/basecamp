@@ -61,13 +61,39 @@ async fn can_manage_student(st: &AppState, u: &CurrentUser, student_id: i64) -> 
     false
 }
 
-async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<(String, String)> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT name, teacher_sub FROM classrooms WHERE id = $1")
+pub struct ClassroomRow {
+    name: String,
+    teacher_sub: String,
+    description: String,
+    google_classroom_url: String,
+    floor: String,
+    room_number: String,
+}
+
+async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<ClassroomRow> {
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT name, teacher_sub, description, google_classroom_url, floor, room_number \
+         FROM classrooms WHERE id = $1")
         .bind(id).fetch_optional(&st.pool).await.ok().flatten();
     match row {
-        Some((name, owner)) if is_site(u) || owner == u.sub => Some((name, owner)),
+        Some((name, teacher_sub, description, google_classroom_url, floor, room_number))
+            if is_site(u) || teacher_sub == u.sub =>
+            Some(ClassroomRow { name, teacher_sub, description,
+                google_classroom_url, floor, room_number }),
         _ => None,
+    }
+}
+
+/// A classroom link is rendered as an <a href> in the teacher
+/// view, so only http(s) URLs with a host are stored — no
+/// javascript:/data: surprises from a pasted field.
+fn valid_classroom_url(url: &str) -> bool {
+    if url.is_empty() { return true; }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(r) => !r.is_empty() && !r.starts_with('/') && r.contains('.'),
+        None => false,
     }
 }
 
@@ -75,32 +101,59 @@ async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<(Strin
 
 pub async fn list_classrooms(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
-    let rows: Vec<(i64, String, i64)> = if is_site(&u) {
-        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id) FROM classrooms c \
+    type Row = (i64, String, i64, String, String, String, String);
+    let rows: Vec<Row> = if is_site(&u) {
+        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
+            c.google_classroom_url, c.floor, c.room_number FROM classrooms c \
             LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
-            GROUP BY c.id, c.name ORDER BY c.name")
+            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, c.room_number \
+            ORDER BY c.name")
             .fetch_all(&st.pool).await.unwrap_or_default()
     } else {
-        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id) FROM classrooms c \
+        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
+            c.google_classroom_url, c.floor, c.room_number FROM classrooms c \
             LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
-            WHERE c.teacher_sub = $1 GROUP BY c.id, c.name ORDER BY c.name")
+            WHERE c.teacher_sub = $1 \
+            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, c.room_number \
+            ORDER BY c.name")
             .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
     };
     Ok(Json(serde_json::json!({ "classrooms": rows.iter().map(|r| serde_json::json!({
-        "id": r.0, "name": r.1, "student_count": r.2 })).collect::<Vec<_>>() })))
+        "id": r.0, "name": r.1, "student_count": r.2, "description": r.3,
+        "google_classroom_url": r.4, "floor": r.5, "room_number": r.6
+    })).collect::<Vec<_>>() })))
 }
 
 #[derive(Deserialize)]
-pub struct ClassroomBody { name: String }
+pub struct ClassroomBody {
+    name: String,
+    #[serde(default)] description: String,
+    #[serde(default)] google_classroom_url: String,
+    #[serde(default)] floor: String,
+    #[serde(default)] room_number: String,
+}
 
-pub async fn create_classroom(State(st): State<AppState>,
-    Extension(u): Extension<CurrentUser>, Json(b): Json<ClassroomBody>) -> ApiResult {
+fn check_classroom_body(b: &ClassroomBody) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if b.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "classroom name is required"));
     }
+    if !valid_classroom_url(b.google_classroom_url.trim()) {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "Google Classroom link must be an http(s) URL"));
+    }
+    Ok(())
+}
+
+pub async fn create_classroom(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<ClassroomBody>) -> ApiResult {
+    check_classroom_body(&b)?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO classrooms (name, teacher_sub, created_at) VALUES ($1, $2, $3) RETURNING id")
+        "INSERT INTO classrooms (name, teacher_sub, created_at, description, \
+         google_classroom_url, floor, room_number) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id")
         .bind(b.name.trim()).bind(&u.sub).bind(auth::now())
+        .bind(b.description.trim()).bind(b.google_classroom_url.trim())
+        .bind(b.floor.trim()).bind(b.room_number.trim())
         .fetch_one(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -111,11 +164,13 @@ pub async fn update_classroom(State(st): State<AppState>,
     if own_classroom(&st, &u, id).await.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     }
-    if b.name.trim().is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "classroom name is required"));
-    }
-    sqlx::query("UPDATE classrooms SET name = $1 WHERE id = $2")
-        .bind(b.name.trim()).bind(id).execute(&st.pool).await.map_err(db_err)?;
+    check_classroom_body(&b)?;
+    sqlx::query("UPDATE classrooms SET name = $1, description = $2, \
+                 google_classroom_url = $3, floor = $4, room_number = $5 WHERE id = $6")
+        .bind(b.name.trim()).bind(b.description.trim())
+        .bind(b.google_classroom_url.trim()).bind(b.floor.trim())
+        .bind(b.room_number.trim()).bind(id)
+        .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -135,7 +190,7 @@ pub async fn delete_classroom(State(st): State<AppState>,
 
 pub async fn classroom_detail(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
-    let Some((name, _)) = own_classroom(&st, &u, id).await else {
+    let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     };
     let kids: Vec<(i64, String, String)> = sqlx::query_as(
@@ -156,7 +211,11 @@ pub async fn classroom_detail(State(st): State<AppState>,
                 "sub": p.0, "username": p.1, "display_name": p.2 })).collect::<Vec<_>>(),
         }));
     }
-    Ok(Json(serde_json::json!({ "id": id, "name": name, "students": students })))
+    Ok(Json(serde_json::json!({ "id": id, "name": room.name,
+        "description": room.description,
+        "google_classroom_url": room.google_classroom_url,
+        "floor": room.floor, "room_number": room.room_number,
+        "students": students })))
 }
 
 #[derive(Deserialize)]
@@ -165,7 +224,7 @@ pub struct RosterBody { student_id: i64 }
 pub async fn roster_add(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
     Json(b): Json<RosterBody>) -> ApiResult {
-    let Some((_, owner)) = own_classroom(&st, &u, id).await else {
+    let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     };
     // Teacher adds only students already on their roster (or any,
@@ -181,7 +240,7 @@ pub async fn roster_add(State(st): State<AppState>,
         .bind(id).bind(b.student_id).execute(&st.pool).await.map_err(db_err)?;
     let _ = sqlx::query("INSERT INTO teacher_links (teacher_sub, student_id) VALUES ($1, $2) \
                  ON CONFLICT(teacher_sub, student_id) DO NOTHING")
-        .bind(&owner).bind(b.student_id).execute(&st.pool).await;
+        .bind(&room.teacher_sub).bind(b.student_id).execute(&st.pool).await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -192,6 +251,38 @@ pub async fn roster_remove(State(st): State<AppState>,
     }
     sqlx::query("DELETE FROM classroom_students WHERE classroom_id = $1 AND student_id = $2")
         .bind(id).bind(student_id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ---------- student profile edit (teacher levels UI) ----------
+
+#[derive(Deserialize)]
+pub struct StudentProfileBody {
+    display_name: String,
+    #[serde(default)] avatar: String,
+}
+
+/// Teacher edits a roster/classroom student's display name and
+/// avatar. PIN changes stay on the reset-pin endpoint; the
+/// Janus link itself is never editable here.
+pub async fn update_student_profile(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<StudentProfileBody>) -> ApiResult {
+    if !is_teacher(&u) || !can_manage_student(&st, &u, id).await {
+        return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+    }
+    if b.display_name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "display name is required"));
+    }
+    let avatar = if b.avatar.trim().is_empty() { "🦊" } else { b.avatar.trim() };
+    let done = sqlx::query(
+        "UPDATE profiles SET display_name = $1, avatar = $2 \
+         WHERE id = $3 AND kind = 'student'")
+        .bind(b.display_name.trim()).bind(avatar).bind(id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    if done.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "student not found"));
+    }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -630,5 +721,17 @@ mod tests {
             .bind(id).execute(&pool).await.unwrap();
         assert_eq!(claim_matching_invites(&pool, "sub-dad", "dad",
             "dad@example.ca", true).await.unwrap(), 0);
+    }
+    #[test]
+    fn classroom_url_only_http_with_host() {
+        assert!(valid_classroom_url(""));
+        assert!(valid_classroom_url("https://classroom.google.com/c/abc"));
+        assert!(valid_classroom_url("http://example.ca/room"));
+        assert!(!valid_classroom_url("javascript:alert(1)"));
+        assert!(!valid_classroom_url("data:text/html,x"));
+        assert!(!valid_classroom_url("https://"));
+        assert!(!valid_classroom_url("https:///path"));
+        assert!(!valid_classroom_url("classroom.google.com"));
+        assert!(!valid_classroom_url("https://exa mple.ca"));
     }
 }

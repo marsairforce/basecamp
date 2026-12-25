@@ -135,10 +135,14 @@ the test; the checklist above is written to make it a formality.
 
 Two workflows:
 
-- **Teacher**: Teacher view → Classrooms → New classroom → open it.
-  Add students (pick a waiting Janus student, or invite by Janus
-  username or email), then add each student's parent the same three
+- **Teacher**: levels with breadcrumbs — Teacher (classroom list)
+  → classroom (description, Google Classroom link, floor, room
+  number, student roster) → student (parents + coverage). Add
+  student opens an add/edit view with Student | Parent left tabs:
+  pick a waiting Janus student, create a profile, or invite by
+  Janus username or email; then add the parent the same three
   ways. When the parent logs in, their child is already there.
+  Levels are hash deep-links (`#teacher/classroom/3/student/7`).
 - **Parent**: Parent view → add a child by picking a waiting Janus
   student, or invite by username/email. No teacher needed.
 

@@ -55,14 +55,22 @@
 	// these endpoints are unavailable.
 	let classrooms = $state<any[]>([]);
 	let classroomsError = $state('');
-	let classroom = $state<any>(null); // detail {id,name,students:[…]}
+	let classroom = $state<any>(null); // detail {id,name,…,students:[…]}
+	// Teacher levels (breadcrumbs): list → classroom → student,
+	// with add/edit student as its own level. The hash carries
+	// the level (#teacher/classroom/3/student/7/edit/parent)
+	// so back button and deep links work.
+	let teacherLevel = $state<'list' | 'classroom' | 'student' | 'add-student' | 'edit-student'>('list');
+	let teacherTab = $state<'student' | 'parent'>('student');
 	let newClassroomName = $state('');
-	let renameClassroomName = $state('');
+	let classroomForm = $state({ name: '', description: '',
+		google_classroom_url: '', floor: '', room_number: '' });
+	let editStudentForm = $state({ display_name: '', avatar: '🦊' });
 	let rosterAddId = $state(0); // existing roster student to add
 	let rosterStudentId = $state(0); // selected student in detail
-	let classStudentPath = $state<'unlinked' | 'username' | 'email'>('unlinked');
+	let classStudentPath = $state<'unlinked' | 'create' | 'username' | 'email'>('unlinked');
 	let classStudentForm = $state(
-		{ display_name: '', username: '', email: '', pin: '', janus_sub: '' });
+		{ display_name: '', avatar: '🦊', username: '', email: '', pin: '', janus_sub: '' });
 	let parentPath = $state<'known' | 'username' | 'email'>('known');
 	let parentForm = $state({ sub: '', username: '', email: '', display_name: '' });
 	let knownParents = $state<any[]>([]);
@@ -178,6 +186,11 @@
 			if (location.hash.startsWith('#settings') && hasRole('site_admin')
 				&& auth.me?.user?.auth_method !== 'pin') {
 				loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+			} else if (location.hash.startsWith('#teacher')
+				&& (hasRole('teacher') || hasRole('site_admin'))
+				&& auth.me?.user?.auth_method !== 'pin') {
+				if (view === 'teacher' && teacherData) syncTeacherFromHash();
+				else loadTeacher();
 			}
 		});
 		try {
@@ -224,7 +237,10 @@
 	function switchView(id: string) {
 		if (id === 'student') loadStudent();
 		else if (id === 'parent') loadParent();
-		else if (id === 'teacher') loadTeacher();
+		else if (id === 'teacher') {
+			if (!location.hash.startsWith('#teacher')) location.hash = 'teacher';
+			loadTeacher();
+		}
 		else if (id === 'content') loadContent();
 		else if (id === 'settings') loadSettings('profiles');
 	}
@@ -485,17 +501,67 @@
 	}
 	async function fetchClassroom(id: number) {
 		classroom = await api(`/api/teacher/classrooms/${id}`);
-		renameClassroomName = classroom.name;
+		classroomForm = {
+			name: classroom.name ?? '',
+			description: classroom.description ?? '',
+			google_classroom_url: classroom.google_classroom_url ?? '',
+			floor: classroom.floor ?? '',
+			room_number: classroom.room_number ?? ''
+		};
 		if (!classroom.students?.some((s: any) => s.id === rosterStudentId)) {
-			rosterStudentId = classroom.students?.[0]?.id ?? 0;
+			rosterStudentId = 0;
 		}
 	}
-	async function openClassroom(id: number) {
+	// Teacher level navigation is hash-driven; these helpers
+	// only set the hash and the hashchange listener (or
+	// loadTeacher on first entry) syncs state from it.
+	function goTeacher(hash: string) {
+		if (location.hash === hash) syncTeacherFromHash();
+		else location.hash = hash;
+	}
+	const classroomHash = () => `#teacher/classroom/${classroom.id}`;
+	const studentHash = (sid: number) => `${classroomHash()}/student/${sid}`;
+	async function syncTeacherFromHash() {
+		const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
+		// parts: teacher [classroom {id} [add-student | student {sid} [edit [parent]]]]
+		if (parts[0] !== 'teacher' || parts.length === 1) {
+			teacherLevel = 'list'; classroom = null; rosterStudentId = 0;
+			return;
+		}
+		if (parts[1] !== 'classroom' || !Number(parts[2])) {
+			teacherLevel = 'list'; classroom = null;
+			return;
+		}
+		const cid = Number(parts[2]);
 		await guard(async () => {
-			await fetchClassroom(id);
-			await loadKnownParents();
-			await loadUnlinked('teacher');
+			if (classroom?.id !== cid) {
+				await fetchClassroom(cid);
+				await loadKnownParents();
+				await loadUnlinked('teacher');
+			}
+			if (parts[3] === 'add-student') {
+				teacherLevel = 'add-student';
+				teacherTab = parts[4] === 'parent' ? 'parent' : 'student';
+				rosterStudentId = 0;
+			} else if (parts[3] === 'student' && Number(parts[4])) {
+				const sid = Number(parts[4]);
+				const st = classroom.students?.find((x: any) => x.id === sid);
+				if (!st) throw new Error('That student is not in this classroom.');
+				rosterStudentId = sid;
+				selectedChild = sid;
+				editStudentForm = { display_name: st.display_name, avatar: st.avatar || '🦊' };
+				if (parts[5] === 'edit') {
+					teacherLevel = 'edit-student';
+					teacherTab = parts[6] === 'parent' ? 'parent' : 'student';
+				} else {
+					teacherLevel = 'student';
+				}
+			} else {
+				teacherLevel = 'classroom';
+				rosterStudentId = 0;
+			}
 		});
+		if (error) { teacherLevel = classroom ? 'classroom' : 'list'; }
 	}
 	async function refreshClassroom() {
 		await loadClassrooms();
@@ -507,17 +573,22 @@
 			const r = await post('/api/teacher/classrooms', { name: newClassroomName.trim() });
 			newClassroomName = '';
 			await loadClassrooms();
-			if (r.id) { await fetchClassroom(r.id); await loadKnownParents(); }
 			notice = 'Classroom created.';
+			if (r.id) goTeacher(`#teacher/classroom/${r.id}`);
 		});
 	}
-	async function renameClassroom() {
+	async function saveClassroom() {
 		await guard(async () => {
-			if (!renameClassroomName.trim()) throw new Error('Give the classroom a name first.');
-			await put(`/api/teacher/classrooms/${classroom.id}`,
-				{ name: renameClassroomName.trim() });
+			if (!classroomForm.name.trim()) throw new Error('Give the classroom a name first.');
+			await put(`/api/teacher/classrooms/${classroom.id}`, {
+				name: classroomForm.name.trim(),
+				description: classroomForm.description.trim(),
+				google_classroom_url: classroomForm.google_classroom_url.trim(),
+				floor: classroomForm.floor.trim(),
+				room_number: classroomForm.room_number.trim()
+			});
 			await refreshClassroom();
-			notice = 'Classroom renamed.';
+			notice = 'Classroom saved.';
 		});
 	}
 	async function deleteClassroom() {
@@ -527,6 +598,7 @@
 			classroom = null;
 			await loadClassrooms();
 			notice = 'Classroom deleted.';
+			goTeacher('#teacher');
 		});
 	}
 	async function removeFromClassroom(studentId: number) {
@@ -580,31 +652,39 @@
 			notice = 'Invite revoked.';
 		});
 	}
-	// Three paths into a classroom: pick a Janus student already
-	// waiting (create/link profile + PIN, then enrol), or invite
-	// by username / by email (enrolment rides the invite).
+	// Paths into a classroom: pick a Janus student already
+	// waiting (link profile + PIN), create a local profile, or
+	// invite by username / email (enrolment rides the invite).
+	// Every path lands on the student's Parent tab next, so
+	// adding the parent is the obvious following step.
 	async function addStudentToClassroom() {
 		await guard(async () => {
 			const f = classStudentForm;
 			if (!f.display_name.trim()) throw new Error('Display name is required.');
 			if (!f.pin) throw new Error('Set a PIN (4+ digits) so they can log in on a shared device.');
-			if (classStudentPath === 'unlinked') {
-				if (!f.janus_sub) throw new Error('Pick a Janus student waiting to be linked.');
+			let sid = 0;
+			let msg = '';
+			if (classStudentPath === 'unlinked' || classStudentPath === 'create') {
+				if (classStudentPath === 'unlinked' && !f.janus_sub)
+					throw new Error('Pick a Janus student waiting to be linked.');
 				const r = await post('/api/teacher/students', {
-					display_name: f.display_name.trim(), avatar: '🦊',
-					pin: f.pin, janus_sub: f.janus_sub
+					display_name: f.display_name.trim(),
+					avatar: f.avatar.trim() || '🦊',
+					pin: f.pin,
+					janus_sub: classStudentPath === 'unlinked' ? f.janus_sub : ''
 				});
+				sid = r.id;
 				await post(`/api/teacher/classrooms/${classroom.id}/students`,
-					{ student_id: r.id });
-				classStudentForm = { display_name: '', username: '', email: '', pin: '', janus_sub: '' };
-				await loadTeacher();
-				notice = 'Student linked and added to the classroom.';
+					{ student_id: sid });
+				msg = classStudentPath === 'unlinked'
+					? 'Student linked and added to the classroom. Now add a parent.'
+					: 'Student created and added to the classroom. Now add a parent.';
 			} else {
 				if (classStudentPath === 'username' && !f.username.trim())
 					throw new Error('Username is required for a username invite.');
 				if (classStudentPath === 'email' && !f.email.trim())
 					throw new Error('Email is required for an email invite.');
-				await createInvite({
+				const inv = await createInvite({
 					role: 'student',
 					username: classStudentPath === 'username' ? f.username.trim() : undefined,
 					email: classStudentPath === 'email' ? f.email.trim() : undefined,
@@ -612,17 +692,36 @@
 					classroom_id: classroom.id,
 					pin: f.pin
 				});
-				classStudentForm = { display_name: '', username: '', email: '', pin: '', janus_sub: '' };
-				await refreshClassroom();
-				notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
+				sid = inv.student_id;
+				msg = 'Invite created — copy the link below and send it yourself. Basecamp sends no email. Now add a parent.';
 			}
+			classStudentForm = { display_name: '', avatar: '🦊', username: '', email: '', pin: '', janus_sub: '' };
+			await loadTeacherData();
+			await fetchClassroom(classroom.id);
+			notice = msg;
+			if (sid) goTeacher(`${studentHash(sid)}/edit/parent`);
+		});
+	}
+	async function saveStudentProfile() {
+		await guard(async () => {
+			if (!editStudentForm.display_name.trim())
+				throw new Error('Display name is required.');
+			await put(`/api/teacher/students/${rosterStudentId}`, {
+				display_name: editStudentForm.display_name.trim(),
+				avatar: editStudentForm.avatar.trim() || '🦊'
+			});
+			await loadTeacherData();
+			await fetchClassroom(classroom.id);
+			const st = classroom.students?.find((x: any) => x.id === rosterStudentId);
+			if (st) editStudentForm = { display_name: st.display_name, avatar: st.avatar || '🦊' };
+			notice = 'Student saved.';
 		});
 	}
 	// Three paths to a parent for the selected roster student:
 	// link a known parent now, or invite by username / email.
 	async function addParentToStudent() {
 		await guard(async () => {
-			if (!rosterStudentId) throw new Error('Select a student in the roster first.');
+			if (!rosterStudentId) throw new Error('Open a student first.');
 			const f = parentForm;
 			if (parentPath === 'known') {
 				if (!f.sub) throw new Error('Pick a known parent first.');
@@ -691,22 +790,20 @@
 		.filter((c: any) => !classroom?.students?.some((s: any) => s.id === c.id)));
 
 	// ----- teacher / content / admin -----
+	async function loadTeacherData() {
+		teacherData = await api('/api/teacher/roster');
+		await loadUnlinked('teacher');
+		await loadClassrooms();
+		await loadInvites();
+	}
 	async function loadTeacher() {
 		await guard(async () => {
-			teacherData = await api('/api/teacher/roster');
-			if (teacherData.students.length && !selectedChild) {
-				selectedChild = teacherData.students[0].id;
-			}
-			await loadUnlinked('teacher');
-			await loadClassrooms();
-			await loadInvites();
-			if (classroom) {
-				// Keep an open classroom fresh across reloads; if
-				// it vanished (deleted), fall back to the list.
-				try { await fetchClassroom(classroom.id); }
-				catch { classroom = null; }
-			}
+			await loadTeacherData();
 			view = 'teacher';
+			// Land on the level the hash names (deep link /
+			// back button); plain entry is the classroom list.
+			if (location.hash.startsWith('#teacher')) await syncTeacherFromHash();
+			else { teacherLevel = 'list'; classroom = null; }
 		});
 	}
 	async function loadContent() {
@@ -880,6 +977,17 @@
 			</table>
 		{/if}
 	</div>
+{/snippet}
+
+
+{#snippet teacherCrumbs(crumbs: { label: string; href?: string }[])}
+	<nav class="breadcrumbs" aria-label="Breadcrumb">
+		{#each crumbs as c, i}
+			{#if i > 0}<span class="crumb-sep" aria-hidden="true">/</span>{/if}
+			{#if c.href}<a href={c.href}>{c.label}</a>
+			{:else}<span aria-current="page">{c.label}</span>{/if}
+		{/each}
+	</nav>
 {/snippet}
 
 {#if switcherViews.length && view !== 'player' && view !== 'home' && view !== 'noaccess'}
@@ -1327,22 +1435,41 @@
 	{@render invitesPanel()}
 
 {:else if view === 'teacher' && teacherData}
-	<h1>🍎 Teacher</h1>
-	{#if !classroom}
+	{@render teacherCrumbs(
+		teacherLevel === 'list' ? [{ label: '🍎 Teacher' }]
+		: teacherLevel === 'classroom' ? [
+			{ label: '🍎 Teacher', href: '#teacher' },
+			{ label: classroom?.name ?? 'Classroom' }]
+		: teacherLevel === 'add-student' ? [
+			{ label: '🍎 Teacher', href: '#teacher' },
+			{ label: classroom?.name ?? 'Classroom', href: classroomHash() },
+			{ label: 'Add student' }]
+		: [
+			{ label: '🍎 Teacher', href: '#teacher' },
+			{ label: classroom?.name ?? 'Classroom', href: classroomHash() },
+			...(teacherLevel === 'edit-student'
+				? [{ label: rosterStudent?.display_name ?? 'Student', href: studentHash(rosterStudentId) },
+					{ label: 'Edit' }]
+				: [{ label: rosterStudent?.display_name ?? 'Student' }])])}
+
+	{#if teacherLevel === 'list'}
+		<h1>🍎 Teacher</h1>
 		<div class="panel">
 			<h2>Classrooms</h2>
 			{#if classroomsError}
-				<p class="muted">Classrooms are not available right now ({classroomsError}).
-					The roster below still works.</p>
+				<p class="muted">Classrooms are not available right now ({classroomsError}).</p>
 			{:else if classrooms.length === 0}
 				<p class="muted">No classrooms yet — create the first one below.</p>
 			{:else}
 				<table>
-					<thead><tr><th>Classroom</th><th>Students</th></tr></thead>
+					<thead><tr><th>Classroom</th><th>Room</th><th>Students</th></tr></thead>
 					<tbody>
 						{#each classrooms as c}
-							<tr class="clickable" onclick={() => openClassroom(c.id)}>
-								<td>{c.name}</td><td>{c.student_count}</td>
+							<tr class="clickable" onclick={() => goTeacher(`#teacher/classroom/${c.id}`)}>
+								<td>{c.name}</td>
+								<td>{[c.floor && `Floor ${c.floor}`, c.room_number && `Room ${c.room_number}`]
+									.filter(Boolean).join(' · ') || '—'}</td>
+								<td>{c.student_count}</td>
 							</tr>
 						{/each}
 					</tbody>
@@ -1354,34 +1481,49 @@
 				<button class="primary" onclick={createClassroom}>New classroom</button>
 			</div>
 		</div>
-	{:else}
+		{@render invitesPanel()}
+
+	{:else if teacherLevel === 'classroom' && classroom}
+		<h1>{classroom.name}</h1>
+		<div class="panel">
+			<h2>Classroom</h2>
+			<div class="edit-form">
+				<label>Name <input bind:value={classroomForm.name} /></label>
+				<label>Floor <input bind:value={classroomForm.floor} placeholder="e.g. 2" /></label>
+				<label>Room number <input bind:value={classroomForm.room_number} placeholder="e.g. 214" /></label>
+				<label class="wide">Description
+					<textarea rows="2" bind:value={classroomForm.description}
+						placeholder="What is this classroom?"></textarea></label>
+				<label class="wide">Google Classroom link
+					<input bind:value={classroomForm.google_classroom_url} type="url"
+						placeholder="https://classroom.google.com/…" /></label>
+			</div>
+			{#if classroom.google_classroom_url}
+				<p><a href={classroom.google_classroom_url} target="_blank" rel="noopener noreferrer">
+					Open in Google Classroom ↗</a></p>
+			{/if}
+			<div class="row">
+				<button class="primary" onclick={saveClassroom}>Save classroom</button>
+				<button onclick={deleteClassroom}>Delete classroom</button>
+			</div>
+		</div>
+
 		<div class="panel">
 			<div class="row" style="justify-content:space-between">
-				<h2>{classroom.name}</h2>
-				<button onclick={() => (classroom = null)}>← All classrooms</button>
-			</div>
-			<div class="row">
-				<input aria-label="Classroom name" bind:value={renameClassroomName} />
-				<button onclick={renameClassroom}>Rename</button>
-				<button onclick={deleteClassroom}>Delete classroom</button>
+				<h2>Students</h2>
+				<button class="primary" onclick={() => goTeacher(`${classroomHash()}/add-student`)}>
+					Add student</button>
 			</div>
 			{#if classroom.students?.length}
 				<table>
 					<thead><tr><th>Student</th><th>Parents</th><th></th></tr></thead>
 					<tbody>
 						{#each classroom.students as s}
-							<tr class="clickable" class:selected-row={s.id === rosterStudentId}
-								onclick={() => { rosterStudentId = s.id; selectedChild = s.id; }}>
+							<tr class="clickable" onclick={() => goTeacher(studentHash(s.id))}>
 								<td>{s.avatar} {s.display_name}</td>
 								<td>
 									{#if s.parents?.length}
-										{#each s.parents as p}
-											<span class="chip">{p.display_name || p.username || p.sub}
-												<button class="chip-x" title="Unlink parent"
-													aria-label="Unlink {p.display_name || p.username || p.sub}"
-													onclick={(e) => { e.stopPropagation(); unlinkParent(s.id, p.sub); }}>✕</button>
-											</span>
-										{/each}
+										{s.parents.map((p: any) => p.display_name || p.username || p.sub).join(', ')}
 									{:else}<span class="muted">none linked</span>{/if}
 								</td>
 								<td><button onclick={(e) => { e.stopPropagation(); removeFromClassroom(s.id); }}>Remove</button></td>
@@ -1392,9 +1534,8 @@
 			{:else}
 				<p class="muted">No students in this classroom yet.</p>
 			{/if}
-
-			<h3>Add an existing roster student</h3>
 			{#if addableRosterStudents.length}
+				<h3>Add an existing roster student</h3>
 				<div class="row">
 					<select bind:value={rosterAddId} aria-label="Roster student to add">
 						<option value={0}>Pick a student…</option>
@@ -1402,170 +1543,226 @@
 							<option value={c.id}>{c.avatar} {c.display_name}</option>
 						{/each}
 					</select>
-					<button class="primary" onclick={addExistingToClassroom}>Add to classroom</button>
-				</div>
-			{:else}
-				<p class="muted">Everyone on your roster is already in this classroom.</p>
-			{/if}
-
-			<h3>Add a student</h3>
-			<div class="row" role="group" aria-label="How to add a student">
-				<button class:active={classStudentPath === 'unlinked'}
-					onclick={() => (classStudentPath = 'unlinked')}>Pick waiting Janus student</button>
-				<button class:active={classStudentPath === 'username'}
-					onclick={() => (classStudentPath = 'username')}>Invite by username</button>
-				<button class:active={classStudentPath === 'email'}
-					onclick={() => (classStudentPath = 'email')}>Invite by email</button>
-			</div>
-			<div class="row">
-				<input placeholder="Display name" bind:value={classStudentForm.display_name} />
-				{#if classStudentPath === 'unlinked'}
-					{#if unlinked.length}
-						<select aria-label="Janus student waiting to be linked"
-							onchange={(e) => {
-								const u = unlinked.find((x) => x.sub === e.currentTarget.value);
-								classStudentForm.janus_sub = u?.sub ?? '';
-								if (u && !classStudentForm.display_name)
-									classStudentForm.display_name = u.display_name || u.username || '';
-							}}>
-							<option value="">Pick a Janus student…</option>
-							{#each unlinked as u}
-								<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
-							{/each}
-						</select>
-					{:else}
-						<span class="muted">No Janus students are waiting to be linked
-							{auth.me?.mode !== 'janus' ? '(standalone demo)' : ''} — invite by username or email instead.</span>
-					{/if}
-				{:else if classStudentPath === 'username'}
-					<input placeholder="Janus username" bind:value={classStudentForm.username} />
-				{:else}
-					<input placeholder="Email" type="email" bind:value={classStudentForm.email} />
-				{/if}
-				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={classStudentForm.pin} />
-				<button class="primary" onclick={addStudentToClassroom}>
-					{classStudentPath === 'unlinked' ? 'Link & add' : 'Create invite link'}</button>
-			</div>
-			{#if classStudentPath !== 'unlinked'}
-				<p class="muted">You get a link to copy and send yourself
-					(Basecamp sends no email); claiming enrols them here.
-					A Janus admin must still grant the student role in Janus.</p>
-			{/if}
-
-			<h3>Add a parent{#if rosterStudent} for {rosterStudent.display_name}{/if}</h3>
-			{#if !rosterStudent}
-				<p class="muted">Select a student in the roster above first.</p>
-			{:else}
-				<div class="row" role="group" aria-label="How to add a parent">
-					<button class:active={parentPath === 'known'}
-						onclick={() => (parentPath = 'known')}>Pick known parent</button>
-					<button class:active={parentPath === 'username'}
-						onclick={() => (parentPath = 'username')}>Invite by username</button>
-					<button class:active={parentPath === 'email'}
-						onclick={() => (parentPath = 'email')}>Invite by email</button>
-				</div>
-				<div class="row">
-					{#if parentPath === 'known'}
-						{#if parentsError}
-							<span class="muted">Known parents are not available right now ({parentsError}).</span>
-						{:else if knownParents.length}
-							<select bind:value={parentForm.sub} aria-label="Known parent">
-								<option value="">Pick a parent…</option>
-								{#each knownParents as p}
-									<option value={p.sub}>{p.display_name || p.username} ({p.username || p.sub})</option>
-								{/each}
-							</select>
-						{:else}
-							<span class="muted">No known parents yet — invite by username or email.</span>
-						{/if}
-					{:else}
-						<input placeholder="Display name (optional)" bind:value={parentForm.display_name} />
-						{#if parentPath === 'username'}
-							<input placeholder="Janus username" bind:value={parentForm.username} />
-						{:else}
-							<input placeholder="Email" type="email" bind:value={parentForm.email} />
-						{/if}
-					{/if}
-					<button class="primary" onclick={addParentToStudent}>
-						{parentPath === 'known' ? 'Link parent' : 'Create invite link'}</button>
+					<button onclick={addExistingToClassroom}>Add to classroom</button>
 				</div>
 			{/if}
 		</div>
-	{/if}
-	<h2>Class roster</h2>
-	<div class="row">
-		<label>Student
-			<select bind:value={selectedChild}>
-				{#each teacherData.students as c}<option value={c.id}>{c.avatar} {c.display_name}</option>{/each}
-			</select>
-		</label>
-	</div>
-	<table>
-		<thead><tr><th>Student</th><th>Skills solid</th><th>Sets</th><th>Streak</th></tr></thead>
-		<tbody>
-			{#each teacherData.students as c}
-				<tr class="clickable" onclick={() => (selectedChild = c.id)}>
-					<td>{c.avatar} {c.display_name}</td>
-					<td>{c.analytics.solid_count}</td>
-					<td>{c.analytics.sets_completed}</td>
-					<td>{c.analytics.streak}</td>
-				</tr>
-			{/each}
-		</tbody>
-	</table>
-	{#if child}
+
+	{:else if teacherLevel === 'student' && classroom && rosterStudent}
+		<h1>{rosterStudent.avatar} {rosterStudent.display_name}</h1>
 		<div class="panel">
-			<h2>{child.display_name} — coverage</h2>
-			<table>
-				<thead><tr><th>Skill</th><th>Grade</th><th>State</th><th>First-try</th></tr></thead>
-				<tbody>
-					{#each child.analytics.skills as row}
-						<tr><td>{row.skill.name}</td><td>{row.skill.grade}</td>
-							<td><span class="chip {row.state}">{row.state}</span></td>
-							<td>{row.first_try_accuracy == null ? '—'
-								: Math.round(row.first_try_accuracy * 100) + '%'}</td></tr>
-					{/each}
-				</tbody>
-			</table>
-			<h3>Reset PIN</h3>
-			<div class="row">
-				<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
-				<button onclick={() => doResetPin('teacher')}>Reset</button>
-			</div>
-			<h3>Assign a set</h3>
-			<div class="row">
-				<select bind:value={recommendSkill}>
-					<option value="">Pick a skill…</option>
-					{#each child.analytics.skills as row}
-						<option value={row.skill.slug}>{row.skill.name}</option>
-					{/each}
-				</select>
-				<button class="primary" onclick={() => recommend('teacher')}>Assign</button>
-			</div>
+			<h2>Parents</h2>
+			{#if rosterStudent.parents?.length}
+				<table>
+					<thead><tr><th>Parent</th><th>Username</th></tr></thead>
+					<tbody>
+						{#each rosterStudent.parents as p}
+							<tr><td>{p.display_name || p.username || p.sub}</td>
+								<td>{p.username || '—'}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="muted">No parent linked yet.</p>
+			{/if}
+			<p class="row">
+				<button class="primary" onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit`)}>
+					Edit student</button>
+				<button onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit/parent`)}>
+					Add / edit parents</button>
+			</p>
 		</div>
-	{/if}
-	<div class="panel">
-		<h2>Add a student</h2>
-		<div class="row">
-			<input placeholder="Name" bind:value={newStudent.display_name} />
-			<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
-			<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
-			{#if auth.me?.mode === 'janus'}
-				{#if unlinked.length}
-					<select aria-label="Janus student waiting to be linked"
-						onchange={(e) => pickUnlinked(e.currentTarget.value)}>
-						<option value="">Pick a Janus student…</option>
-						{#each unlinked as u}
-							<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+		{#if child && child.id === rosterStudentId}
+			<div class="panel">
+				<h2>Coverage</h2>
+				<p class="muted">{child.analytics.solid_count} skills solid ·
+					{child.analytics.sets_completed} sets ·
+					{child.analytics.streak}-day streak</p>
+				<table>
+					<thead><tr><th>Skill</th><th>Grade</th><th>State</th><th>First-try</th></tr></thead>
+					<tbody>
+						{#each child.analytics.skills as row}
+							<tr><td>{row.skill.name}</td><td>{row.skill.grade}</td>
+								<td><span class="chip {row.state}">{row.state}</span></td>
+								<td>{row.first_try_accuracy == null ? '—'
+									: Math.round(row.first_try_accuracy * 100) + '%'}</td></tr>
+						{/each}
+					</tbody>
+				</table>
+				<h3>Reset PIN</h3>
+				<div class="row">
+					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
+					<button onclick={() => doResetPin('teacher')}>Reset</button>
+				</div>
+				<h3>Assign a set</h3>
+				<div class="row">
+					<select bind:value={recommendSkill}>
+						<option value="">Pick a skill…</option>
+						{#each child.analytics.skills as row}
+							<option value={row.skill.slug}>{row.skill.name}</option>
 						{/each}
 					</select>
-				{/if}
-				<input placeholder="…or Janus sub" bind:value={newStudent.janus_sub} />
-			{/if}
-			<button class="primary" onclick={() => addStudent('teacher')}>Create</button>
+					<button class="primary" onclick={() => recommend('teacher')}>Assign</button>
+				</div>
+			</div>
+		{/if}
+
+	{:else if (teacherLevel === 'add-student' || teacherLevel === 'edit-student') && classroom}
+		<h1>{teacherLevel === 'add-student' ? 'Add student'
+			: `Edit ${rosterStudent?.display_name ?? 'student'}`}</h1>
+		<div class="settings-layout">
+			<div class="settings-nav" role="tablist" aria-label="Student sections">
+				<button role="tab" aria-selected={teacherTab === 'student'}
+					class:active={teacherTab === 'student'}
+					onclick={() => (teacherTab = 'student')}>🧒 Student</button>
+				<button role="tab" aria-selected={teacherTab === 'parent'}
+					class:active={teacherTab === 'parent'}
+					onclick={() => (teacherTab = 'parent')}>👨‍👩‍👧 Parent</button>
+			</div>
+			<div class="settings-content">
+				<div class="panel" role="tabpanel" hidden={teacherTab !== 'student'}>
+					{#if teacherLevel === 'edit-student' && rosterStudent}
+						<h2>Student</h2>
+						<div class="edit-form">
+							<label>Display name <input bind:value={editStudentForm.display_name} /></label>
+							<label>Avatar emoji <input bind:value={editStudentForm.avatar} /></label>
+						</div>
+						<div class="row">
+							<button class="primary" onclick={saveStudentProfile}>Save student</button>
+							<button onclick={() => goTeacher(studentHash(rosterStudentId))}>Done</button>
+						</div>
+						<h3>Reset PIN</h3>
+						<div class="row">
+							<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
+							<button onclick={() => doResetPin('teacher')}>Reset</button>
+						</div>
+					{:else}
+						<h2>Add a student to {classroom.name}</h2>
+						<div class="row" role="group" aria-label="How to add a student">
+							<button class:active={classStudentPath === 'unlinked'}
+								onclick={() => (classStudentPath = 'unlinked')}>Pick waiting Janus student</button>
+							<button class:active={classStudentPath === 'create'}
+								onclick={() => (classStudentPath = 'create')}>Create profile</button>
+							<button class:active={classStudentPath === 'username'}
+								onclick={() => (classStudentPath = 'username')}>Invite by username</button>
+							<button class:active={classStudentPath === 'email'}
+								onclick={() => (classStudentPath = 'email')}>Invite by email</button>
+						</div>
+						<div class="edit-form">
+							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
+							<label>Avatar emoji <input bind:value={classStudentForm.avatar} /></label>
+							{#if classStudentPath === 'unlinked'}
+								<label>Janus student waiting to be linked
+									{#if unlinked.length}
+										<select onchange={(e) => {
+											const u = unlinked.find((x) => x.sub === e.currentTarget.value);
+											classStudentForm.janus_sub = u?.sub ?? '';
+											if (u && !classStudentForm.display_name)
+												classStudentForm.display_name = u.display_name || u.username || '';
+										}}>
+											<option value="">Pick a Janus student…</option>
+											{#each unlinked as u}
+												<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+											{/each}
+										</select>
+									{:else}
+										<span class="muted">No Janus students are waiting to be linked
+											{auth.me?.mode !== 'janus' ? '(standalone demo)' : ''}
+											— create a profile, or invite by username or email.</span>
+									{/if}
+								</label>
+							{:else if classStudentPath === 'username'}
+								<label>Janus username <input bind:value={classStudentForm.username} /></label>
+							{:else if classStudentPath === 'email'}
+								<label>Email <input type="email" bind:value={classStudentForm.email} /></label>
+							{/if}
+							<label>PIN (4+ digits)
+								<input inputmode="numeric" bind:value={classStudentForm.pin} /></label>
+						</div>
+						{#if classStudentPath === 'username' || classStudentPath === 'email'}
+							<p class="muted">You get a link to copy and send yourself
+								(Basecamp sends no email); claiming enrols them here.
+								A Janus admin must still grant the student role in Janus.</p>
+						{/if}
+						<div class="row">
+							<button class="primary" onclick={addStudentToClassroom}>
+								{classStudentPath === 'unlinked' ? 'Link & add'
+									: classStudentPath === 'create' ? 'Create & add'
+									: 'Create invite link'}</button>
+							<button onclick={() => goTeacher(classroomHash())}>Cancel</button>
+						</div>
+					{/if}
+				</div>
+
+				<div class="panel" role="tabpanel" hidden={teacherTab !== 'parent'}>
+					{#if teacherLevel === 'add-student' || !rosterStudent}
+						<h2>Parent</h2>
+						<p class="muted">Add the student first — then this tab links
+							or invites their parent. You will land here automatically.</p>
+					{:else}
+						<h2>Parents of {rosterStudent.display_name}</h2>
+						{#if rosterStudent.parents?.length}
+							<table>
+								<thead><tr><th>Parent</th><th>Username</th><th></th></tr></thead>
+								<tbody>
+									{#each rosterStudent.parents as p}
+										<tr>
+											<td>{p.display_name || p.username || p.sub}</td>
+											<td>{p.username || '—'}</td>
+											<td><button onclick={() => unlinkParent(rosterStudentId, p.sub)}>Unlink</button></td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						{:else}
+							<p class="muted">No parent linked yet.</p>
+						{/if}
+						<h3>Add a parent</h3>
+						<div class="row" role="group" aria-label="How to add a parent">
+							<button class:active={parentPath === 'known'}
+								onclick={() => (parentPath = 'known')}>Pick known parent</button>
+							<button class:active={parentPath === 'username'}
+								onclick={() => (parentPath = 'username')}>Invite by username</button>
+							<button class:active={parentPath === 'email'}
+								onclick={() => (parentPath = 'email')}>Invite by email</button>
+						</div>
+						<div class="edit-form">
+							{#if parentPath === 'known'}
+								<label>Known parent
+									{#if parentsError}
+										<span class="muted">Known parents are not available right now ({parentsError}).</span>
+									{:else if knownParents.length}
+										<select bind:value={parentForm.sub}>
+											<option value="">Pick a parent…</option>
+											{#each knownParents as p}
+												<option value={p.sub}>{p.display_name || p.username} ({p.username || p.sub})</option>
+											{/each}
+										</select>
+									{:else}
+										<span class="muted">No known parents yet — invite by username or email.</span>
+									{/if}
+								</label>
+							{:else}
+								<label>Display name (optional)
+									<input bind:value={parentForm.display_name} /></label>
+								{#if parentPath === 'username'}
+									<label>Janus username <input bind:value={parentForm.username} /></label>
+								{:else}
+									<label>Email <input type="email" bind:value={parentForm.email} /></label>
+								{/if}
+							{/if}
+						</div>
+						<div class="row">
+							<button class="primary" onclick={addParentToStudent}>
+								{parentPath === 'known' ? 'Link parent' : 'Create invite link'}</button>
+							<button onclick={() => goTeacher(studentHash(rosterStudentId))}>Done</button>
+						</div>
+					{/if}
+				</div>
+			</div>
 		</div>
-	</div>
-	{@render invitesPanel()}
+		{@render invitesPanel()}
+	{/if}
 
 {:else if view === 'content'}
 	<h1>✏️ Content admin</h1>
@@ -1807,19 +2004,20 @@
 
 <style>
 	.view-switcher { margin-bottom: 1rem; }
+	.breadcrumbs {
+		display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center;
+		margin-bottom: 0.75rem; color: var(--muted);
+	}
+	.breadcrumbs a { color: var(--muted); }
+	.breadcrumbs a:hover { color: var(--accent); }
+	.breadcrumbs [aria-current='page'] { color: var(--text); font-weight: 600; }
+	.crumb-sep { color: var(--border); }
 	.invite-banner { border-color: var(--accent); margin-bottom: 1rem; }
 	.invite-link {
 		border: 1px solid var(--accent); border-radius: 10px;
 		padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--panel-2);
 	}
 	.invite-link input { flex: 1 1 320px; font-family: var(--mono); font-size: 0.9rem; }
-	tr.selected-row { background: var(--panel-2); }
-	tr.selected-row td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
-	.chip-x {
-		min-height: 0; padding: 0 0.15rem; border: none; background: none;
-		color: var(--muted); font-size: 0.85em;
-	}
-	.chip-x:hover { color: var(--danger); }
 	/* Header "Log in" menu scrolls here; clear the sticky header. */
 	.login-panel { scroll-margin-top: 4.5rem; }
 	.login-panel:focus { outline: 2px solid var(--accent); outline-offset: 2px; }

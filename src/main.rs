@@ -1580,6 +1580,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/teacher/roster", get(teacher_roster))
         .route("/api/teacher/assign", post(teacher_assign))
         .route("/api/teacher/students", post(teacher_create_student))
+        .route("/api/teacher/students/{id}", put(people::update_student_profile))
         .route("/api/teacher/unlinked-students", get(unlinked_students))
         .route("/api/teacher/reset-pin", post(teacher_reset_pin))
         .route("/api/content/skills/{slug}", put(content_skill_update))

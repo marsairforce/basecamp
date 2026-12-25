@@ -144,6 +144,8 @@ const TABLES: &[TableSpec] = &[
         name: "classrooms",
         columns: &[
             ("id", Int), ("name", Text), ("teacher_sub", Text), ("created_at", Int),
+            ("description", Text), ("google_classroom_url", Text),
+            ("floor", Text), ("room_number", Text),
         ],
         order_by: "id",
         has_identity: true,
@@ -1943,10 +1945,12 @@ mod tests {
     fn migrations_and_spec_agree_on_shape() {
         let sqlite = migration_shape(concat!(
             include_str!("../migrations/sqlite/001_init.sql"),
-            include_str!("../migrations/sqlite/002_classrooms_invites.sql")));
+            include_str!("../migrations/sqlite/002_classrooms_invites.sql"),
+            include_str!("../migrations/sqlite/003_classroom_fields.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
-            include_str!("../migrations/postgres/002_classrooms_invites.sql")));
+            include_str!("../migrations/postgres/002_classrooms_invites.sql"),
+            include_str!("../migrations/postgres/003_classroom_fields.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
