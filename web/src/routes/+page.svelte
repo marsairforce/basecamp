@@ -49,6 +49,8 @@
 	let newStudent = $state({ display_name: '', avatar: '🦊', pin: '', janus_sub: '' });
 	let unlinked = $state<any[]>([]);
 	let recommendSkill = $state('');
+	let coverageSubject = $state('all');
+	let showUnseen = $state(false);
 	let resetPin = $state('');
 
 	// classrooms / invites / people linking. Every loader here
@@ -65,8 +67,13 @@
 	let teacherLevel = $state<'list' | 'classroom' | 'student' | 'add-student' | 'edit-student'>('list');
 	let teacherTab = $state<'student' | 'parent'>('student');
 	let newClassroomName = $state('');
+	let schoolYears = $state<any[]>([]);
+	let newClassroomYear = $state(0);
+	let classroomTab = $state<'current' | 'previous'>('current');
+	let classroomYearFilter = $state(0); // 0 = all years
 	let classroomForm = $state({ name: '', description: '',
-		google_classroom_url: '', floor: '', room_number: '' });
+		google_classroom_url: '', floor: '', room_number: '', school_year_id: 0 });
+	let yearForm = $state<any>({ id: 0, label: '', starts_on: '', ends_on: '' });
 	let editStudentForm = $state({ display_name: '', avatar: '🦊' });
 	let linkStudentSub = $state(''); // Janus account to bind (link later)
 	let rosterAddId = $state(0); // existing roster student to add
@@ -196,7 +203,8 @@
 			// Deep link into Settings, e.g. #settings/database.
 			if (location.hash.startsWith('#settings') && hasRole('site_admin')
 				&& auth.me?.user?.auth_method !== 'pin') {
-				loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+				loadSettings(location.hash.includes('database') ? 'database'
+				: location.hash.includes('school-years') ? 'school-years' : 'profiles');
 			} else if (location.hash.startsWith('#teacher')
 				&& (hasRole('teacher') || hasRole('site_admin'))
 				&& auth.me?.user?.auth_method !== 'pin') {
@@ -224,7 +232,8 @@
 		else if (hasRole('content_admin')) return loadContent();
 		else if (hasRole('site_admin')) {
 			// Honour a #settings/... deep link on first load.
-			return loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+			return loadSettings(location.hash.includes('database') ? 'database'
+				: location.hash.includes('school-years') ? 'school-years' : 'profiles');
 		}
 		else if (hasRole('student')) return loadStudent();
 		else view = 'home';
@@ -302,13 +311,13 @@
 	}
 
 	// ----- player -----
-	async function startSet(skillSlug: string | null, kiosk: boolean) {
+	async function startSet(skillSlug: string | null, kiosk: boolean, source = 'self', recommendationId = 0) {
 		await guard(async () => {
 			const body: any = kiosk && !skillSlug
 				? { subject: kioskSubject, level: kioskLevel, count: kioskCount }
 				: { skill: skillSlug, count: 10 };
 			const data = await post(kiosk ? '/api/kiosk/start' : '/api/set/start', body);
-			playing = { ...data, kiosk };
+			playing = { ...data, kiosk, source, recommendationId };
 			idx = 0; results = []; feedback = null; tries = 0;
 			setResult = null; entry = ''; matchPairs = {}; matchSel = null;
 			wordHidden = false;
@@ -378,7 +387,9 @@
 		}
 		await guard(async () => {
 			setResult = await post('/api/set/complete', {
-				skill: playing.skill.slug, results
+				skill: playing.skill.slug, results,
+				source: playing.source ?? 'self',
+				recommendation_id: playing.recommendationId || undefined
 			});
 			setResult.correct = correct;
 			setResult.total = results.length;
@@ -491,19 +502,59 @@
 	async function recommend(role: 'parent' | 'teacher') {
 		await guard(async () => {
 			await post(role === 'parent' ? '/api/parent/recommend' : '/api/teacher/assign', {
-				student_id: selectedChild, skill: recommendSkill, note: ''
+				student_id: selectedChild, skill: recommendSkill, note: '',
+				classroom_id: role === 'teacher' ? (classroom?.id ?? undefined) : undefined
 			});
-			notice = 'Added to their Recommended shelf.';
+			notice = 'Assigned — it is on their Recommended shelf and in the ledger below.';
+			recommendSkill = '';
+			if (role === 'teacher') await loadTeacherData(); else await loadParent();
 		});
 	}
 
 	// ----- classrooms / invites / people -----
+	async function loadSchoolYears(admin = false) {
+		try {
+			const r = await api(admin ? '/api/admin/school-years' : '/api/teacher/school-years');
+			schoolYears = r.school_years ?? [];
+			if (!newClassroomYear && schoolYears.length) {
+				newClassroomYear = schoolYears[0].id;
+			}
+		} catch { schoolYears = []; }
+	}
 	async function loadClassrooms() {
 		try {
+			await loadSchoolYears();
 			const r = await api('/api/teacher/classrooms');
 			classrooms = r.classrooms ?? [];
 			classroomsError = '';
 		} catch (e: any) { classrooms = []; classroomsError = e.message; }
+	}
+	async function saveSchoolYear() {
+		await guard(async () => {
+			const body = { label: yearForm.label.trim(),
+				starts_on: yearForm.starts_on, ends_on: yearForm.ends_on };
+			if (yearForm.id) await put(`/api/admin/school-years/${yearForm.id}`, body);
+			else await post('/api/admin/school-years', body);
+			yearForm = { id: 0, label: '', starts_on: '', ends_on: '' };
+			await loadSchoolYears(true);
+			notice = 'School year saved.';
+		});
+	}
+	async function deleteSchoolYear(id: number) {
+		await guard(async () => {
+			await api(`/api/admin/school-years/${id}`, { method: 'DELETE' });
+			await loadSchoolYears(true);
+			notice = 'School year deleted.';
+		});
+	}
+	async function setClassroomStatus(status: string) {
+		await guard(async () => {
+			await post(`/api/teacher/classrooms/${classroom.id}/status`, { status });
+			await refreshClassroom();
+			notice = status === 'closed'
+				? 'Classroom closed (complete). History and student ledgers stay; reopen to make changes.'
+				: 'Classroom reopened.';
+		});
 	}
 	async function loadInvites() {
 		try {
@@ -526,7 +577,8 @@
 			description: classroom.description ?? '',
 			google_classroom_url: classroom.google_classroom_url ?? '',
 			floor: classroom.floor ?? '',
-			room_number: classroom.room_number ?? ''
+			room_number: classroom.room_number ?? '',
+			school_year_id: classroom.school_year_id ?? 0
 		};
 		if (!classroom.students?.some((s: any) => s.id === rosterStudentId)) {
 			rosterStudentId = 0;
@@ -590,7 +642,7 @@
 	async function createClassroom() {
 		await guard(async () => {
 			if (!newClassroomName.trim()) throw new Error('Give the classroom a name first.');
-			const r = await post('/api/teacher/classrooms', { name: newClassroomName.trim() });
+			const r = await post('/api/teacher/classrooms', { name: newClassroomName.trim(), school_year_id: newClassroomYear });
 			newClassroomName = '';
 			await loadClassrooms();
 			notice = 'Classroom created.';
@@ -605,7 +657,8 @@
 				description: classroomForm.description.trim(),
 				google_classroom_url: classroomForm.google_classroom_url.trim(),
 				floor: classroomForm.floor.trim(),
-				room_number: classroomForm.room_number.trim()
+				room_number: classroomForm.room_number.trim(),
+				school_year_id: classroomForm.school_year_id
 			});
 			await refreshClassroom();
 			notice = 'Classroom saved.';
@@ -838,6 +891,20 @@
 			notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
 		});
 	}
+	function fmtDay(v: any): string {
+		if (v == null || v === '' || v === 0) return '—';
+		const d = new Date(v < 1e12 ? v * 1000 : v);
+		return isNaN(d.getTime()) ? '—' : d.toLocaleDateString();
+	}
+	function fmtDuration(ms: any): string {
+		if (ms == null) return '—';
+		const sec = Math.round(ms / 1000);
+		return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
+	}
+	function sourceLabel(src: string): string {
+		return ({ teacher: '🍎 Teacher', parent: '👨‍👩‍👧 Parent', self: '🧒 Self',
+			plan: '🏕️ Plan', assigned: '📌 Assigned', unknown: '—' } as any)[src] ?? src;
+	}
 	function fmtWhen(v: any): string {
 		if (v == null || v === '') return '—';
 		const d = typeof v === 'number'
@@ -890,6 +957,7 @@
 		settingsTab = tab;
 		await guard(async () => {
 			adminData = await api('/api/admin/profiles');
+			await loadSchoolYears(true);
 			view = 'settings';
 			if (tab === 'database') await refreshBackendStatus();
 		});
@@ -958,6 +1026,77 @@
 		teacherData?.students?.find((c: any) => c.id === selectedChild)
 	);
 </script>
+
+{#snippet reportCard(c: any)}
+	<!-- Bank-ledger report card: one chronological table of
+	     assigned (pending or attempted) and self/plan sets.
+	     The ledger belongs to the student, across classrooms
+	     and years; assigning classroom is context snapshot. -->
+	<div class="panel">
+		<h2>📒 Ledger</h2>
+		<p class="muted">{c.analytics.solid_count} skills solid ·
+			{c.analytics.sets_completed} sets ·
+			{c.analytics.streak}-day streak</p>
+		{#if c.analytics.ledger?.length}
+			<div class="table-scroll"><table>
+				<thead><tr><th>Source</th><th>Skill</th><th>Assigned by</th>
+					<th>Assigned</th><th>Attempted</th><th>Time</th>
+					<th>Score</th><th>Status</th></tr></thead>
+				<tbody>
+					{#each c.analytics.ledger as row}
+						<tr>
+							<td>{sourceLabel(row.source)}</td>
+							<td>{row.skill_name}</td>
+							<td>{row.assigned_by ?? '—'}
+								{#if row.classroom_name}<br /><span class="muted">{row.classroom_name}{#if row.school_year_label} · {row.school_year_label}{/if}</span>{/if}</td>
+							<td>{fmtDay(row.assigned_at)}</td>
+							<td>{fmtDay(row.attempted_at)}</td>
+							<td>{fmtDuration(row.duration_ms)}</td>
+							<td>{row.score == null ? '—'
+								: `${row.correct}/${row.items} (${Math.round(row.score * 100)}%)`}</td>
+							<td><span class="chip {row.status === 'pending' ? 'shaky' : 'solid'}">{row.status}</span></td>
+						</tr>
+					{/each}
+				</tbody>
+			</table></div>
+		{:else}
+			<p class="muted">Nothing yet — assigned sets appear here
+				before they are attempted; self-picked sets land here too.</p>
+		{/if}
+	</div>
+	<div class="panel">
+		<h2>Coverage</h2>
+		<div class="row">
+			{#each c.analytics.coverage_summary ?? [] as cs}
+				<span class="chip">{cs.subject}: {cs.solid}/{cs.total} solid
+					· {cs.practising} practising · {cs.shaky} shaky · {cs.unseen} unseen</span>
+			{/each}
+		</div>
+		<div class="row">
+			<label>Subject
+				<select bind:value={coverageSubject}>
+					<option value="all">All</option>
+					<option value="mathematics">Mathematics</option>
+					<option value="language">Language</option>
+				</select>
+			</label>
+			<label><input type="checkbox" bind:checked={showUnseen} /> Show unseen skills</label>
+		</div>
+		<table>
+			<thead><tr><th>Skill</th><th>Grade</th><th>State</th><th>First-try</th></tr></thead>
+			<tbody>
+				{#each c.analytics.skills.filter((r: any) =>
+					(coverageSubject === 'all' || r.skill.subject === coverageSubject) &&
+					(showUnseen || r.state !== 'unseen')) as row}
+					<tr><td>{row.skill.name}</td><td>{row.skill.grade}</td>
+						<td><span class="chip {row.state}">{row.state}</span></td>
+						<td>{row.first_try_accuracy == null ? '—'
+							: Math.round(row.first_try_accuracy * 100) + '%'}</td></tr>
+				{/each}
+			</tbody>
+		</table>
+	</div>
+{/snippet}
 
 {#if error}<p class="error panel" id="page-error" role="alert">{error}</p>{/if}
 {#if notice}<p class="good panel">{notice}</p>{/if}
@@ -1282,7 +1421,7 @@
 			<div class="panel">
 				<h3>{p.skill.name}</h3>
 				<p class="muted">{p.why}</p>
-				<button class="primary big" onclick={() => startSet(p.skill.slug, false)}>▶ Start</button>
+				<button class="primary big" onclick={() => startSet(p.skill.slug, false, 'plan')}>▶ Start</button>
 			</div>
 		{/each}
 	</div>
@@ -1293,7 +1432,7 @@
 				<div class="panel">
 					<h3>{r.skill.name}</h3>
 					{#if r.note}<p class="muted">{r.note}</p>{/if}
-					<button class="primary big" onclick={() => startSet(r.skill.slug, false)}>▶ Start</button>
+					<button class="primary big" onclick={() => startSet(r.skill.slug, false, r.source || 'assigned', r.id)}>▶ Start</button>
 				</div>
 			{/each}
 		</div>
@@ -1373,25 +1512,7 @@
 		<p class="muted">🪙 {child.analytics.balance} capers · 🔥 {child.analytics.streak}-day streak ·
 			{child.analytics.solid_count} skills solid · {child.analytics.sets_completed} sets ·
 			{Math.round(child.analytics.credit_minutes_total)} credited minutes</p>
-		<div class="panel">
-			<h2>Progress by skill</h2>
-			<table>
-				<thead><tr><th>Skill</th><th>Subject</th><th>Grade</th><th>Expectation</th>
-					<th>State</th><th>Attempts</th><th>First-try</th></tr></thead>
-				<tbody>
-					{#each child.analytics.skills as row}
-						<tr>
-							<td>{row.skill.name}</td><td>{row.skill.subject}</td>
-							<td>{row.skill.grade}</td><td>{row.skill.expectation}</td>
-							<td><span class="chip {row.state}">{row.state}</span></td>
-							<td>{row.attempts}</td>
-							<td>{row.first_try_accuracy == null ? '—'
-								: Math.round(row.first_try_accuracy * 100) + '%'}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</div>
+		{@render reportCard(child)}
 		<div class="grid">
 			<div class="panel">
 				<h2>Daily goals</h2>
@@ -1525,20 +1646,42 @@
 		<h1>🍎 Teacher</h1>
 		<div class="panel">
 			<h2>Classrooms</h2>
+			<div class="row" role="tablist" aria-label="Classroom status">
+				<button role="tab" aria-selected={classroomTab === 'current'}
+					class:primary={classroomTab === 'current'}
+					onclick={() => (classroomTab = 'current')}>Current classes</button>
+				<button role="tab" aria-selected={classroomTab === 'previous'}
+					class:primary={classroomTab === 'previous'}
+					onclick={() => (classroomTab = 'previous')}>Previous classes</button>
+				<label>School year
+					<select bind:value={classroomYearFilter}>
+						<option value={0}>All years</option>
+						{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
+					</select>
+				</label>
+			</div>
 			{#if classroomsError}
 				<p class="muted">Classrooms are not available right now ({classroomsError}).</p>
-			{:else if classrooms.length === 0}
-				<p class="muted">No classrooms yet — create the first one below.</p>
+			{:else if classrooms.filter((c: any) =>
+					(classroomTab === 'previous' ? c.status === 'closed' : c.status !== 'closed') &&
+					(!classroomYearFilter || c.school_year_id === classroomYearFilter)).length === 0}
+				<p class="muted">{classroomTab === 'previous'
+					? 'No previous (closed) classes here.'
+					: 'No current classrooms yet — create the first one below.'}</p>
 			{:else}
 				<table>
-					<thead><tr><th>Classroom</th><th>Room</th><th>Students</th></tr></thead>
+					<thead><tr><th>Classroom</th><th>School year</th><th>Room</th><th>Students</th><th>Status</th></tr></thead>
 					<tbody>
-						{#each classrooms as c}
+						{#each classrooms.filter((c: any) =>
+							(classroomTab === 'previous' ? c.status === 'closed' : c.status !== 'closed') &&
+							(!classroomYearFilter || c.school_year_id === classroomYearFilter)) as c}
 							<tr class="clickable" onclick={() => goTeacher(`#teacher/classroom/${c.id}`)}>
 								<td>{c.name}</td>
+								<td>{c.school_year_label || '—'}</td>
 								<td>{[c.floor && `Floor ${c.floor}`, c.room_number && `Room ${c.room_number}`]
 									.filter(Boolean).join(' · ') || '—'}</td>
 								<td>{c.student_count}</td>
+								<td><span class="chip {c.status === 'closed' ? 'shaky' : 'solid'}">{c.status === 'closed' ? 'closed' : 'active'}</span></td>
 							</tr>
 						{/each}
 					</tbody>
@@ -1547,6 +1690,9 @@
 			<div class="row">
 				<input placeholder="New classroom name" bind:value={newClassroomName}
 					onkeydown={(e) => e.key === 'Enter' && createClassroom()} />
+				<select bind:value={newClassroomYear} aria-label="School year">
+					{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
+				</select>
 				<button class="primary" onclick={createClassroom}>New classroom</button>
 			</div>
 		</div>
@@ -1555,9 +1701,22 @@
 	{:else if teacherLevel === 'classroom' && classroom}
 		<h1>{classroom.name}</h1>
 		<div class="panel">
-			<h2>Classroom</h2>
+			<h2>Classroom
+				<span class="chip {classroom.status === 'closed' ? 'shaky' : 'solid'}">
+					{classroom.status === 'closed' ? 'closed (complete)' : 'active'}</span>
+				{#if classroom.school_year_label}<span class="chip">{classroom.school_year_label}</span>{/if}
+			</h2>
+			{#if classroom.status === 'closed'}
+				<p class="muted">This classroom is closed — read-only history.
+					Student ledgers and coverage stay; reopen to make changes.</p>
+			{/if}
 			<div class="edit-form">
 				<label>Name <input bind:value={classroomForm.name} /></label>
+				<label>School year
+					<select bind:value={classroomForm.school_year_id}>
+						{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
+					</select>
+				</label>
 				<label>Floor <input bind:value={classroomForm.floor} placeholder="e.g. 2" /></label>
 				<label>Room number <input bind:value={classroomForm.room_number} placeholder="e.g. 214" /></label>
 				<label class="wide">Description
@@ -1572,7 +1731,12 @@
 					Open in Google Classroom ↗</a></p>
 			{/if}
 			<div class="row">
-				<button class="primary" onclick={saveClassroom}>Save classroom</button>
+				{#if classroom.status === 'closed'}
+					<button class="primary" onclick={() => setClassroomStatus('active')}>Reopen classroom</button>
+				{:else}
+					<button class="primary" onclick={saveClassroom}>Save classroom</button>
+					<button onclick={() => setClassroomStatus('closed')}>Mark complete (close)</button>
+				{/if}
 				<button onclick={deleteClassroom}>Delete classroom</button>
 			</div>
 		</div>
@@ -1580,8 +1744,10 @@
 		<div class="panel">
 			<div class="row" style="justify-content:space-between">
 				<h2>Students</h2>
-				<button class="primary" onclick={() => goTeacher(`${classroomHash()}/add-student`)}>
-					Add student</button>
+{#if classroom.status !== 'closed'}
+					<button class="primary" onclick={() => goTeacher(`${classroomHash()}/add-student`)}>
+						Add student</button>
+				{/if}
 			</div>
 			{#if classroom.students?.length}
 				<table>
@@ -1659,23 +1825,7 @@
 			{/if}
 		</div>
 		{#if child && child.id === rosterStudentId}
-			<div class="panel">
-				<h2>Coverage</h2>
-				<p class="muted">{child.analytics.solid_count} skills solid ·
-					{child.analytics.sets_completed} sets ·
-					{child.analytics.streak}-day streak</p>
-				<table>
-					<thead><tr><th>Skill</th><th>Grade</th><th>State</th><th>First-try</th></tr></thead>
-					<tbody>
-						{#each child.analytics.skills as row}
-							<tr><td>{row.skill.name}</td><td>{row.skill.grade}</td>
-								<td><span class="chip {row.state}">{row.state}</span></td>
-								<td>{row.first_try_accuracy == null ? '—'
-									: Math.round(row.first_try_accuracy * 100) + '%'}</td></tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
+			{@render reportCard(child)}
 			<div class="panel">
 				<h2>Actions</h2>
 				<!-- Assigning work is a teacher action on the read-only
@@ -1996,6 +2146,10 @@
 				aria-selected={settingsTab === 'profiles'}
 				class:active={settingsTab === 'profiles'}
 				onclick={() => openSettingsTab('profiles')}>Profiles</button>
+			<button role="tab" id="settings-tab-school-years"
+				aria-selected={settingsTab === 'school-years'}
+				class:active={settingsTab === 'school-years'}
+				onclick={() => openSettingsTab('school-years')}>School years</button>
 			<button role="tab" id="settings-tab-database"
 				aria-selected={settingsTab === 'database'}
 				class:active={settingsTab === 'database'}
@@ -2022,7 +2176,37 @@
 				</table>
 			</div>
 
-			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-database"
+			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-school-years"
+			hidden={settingsTab !== 'school-years'}>
+			<h2>School years</h2>
+			<p class="muted">Site admin sets up years; every classroom
+				belongs to one. Student ledgers follow the student
+				across years.</p>
+			<table>
+				<thead><tr><th>Label</th><th>Starts</th><th>Ends</th><th>Classrooms</th><th></th></tr></thead>
+				<tbody>
+					{#each schoolYears as y}
+						<tr class="clickable" onclick={() => (yearForm = { ...y })}>
+							<td>{y.label}</td><td>{y.starts_on}</td><td>{y.ends_on}</td>
+							<td>{y.classroom_count}</td>
+							<td><button onclick={(e) => { e.stopPropagation(); deleteSchoolYear(y.id); }}>Delete</button></td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+			<h3>{yearForm.id ? 'Edit' : 'New'} school year</h3>
+			<div class="edit-form">
+				<label>Label <input bind:value={yearForm.label} placeholder="2026-2027" /></label>
+				<label>Starts <input type="date" bind:value={yearForm.starts_on} /></label>
+				<label>Ends <input type="date" bind:value={yearForm.ends_on} /></label>
+			</div>
+			<div class="row">
+				<button class="primary" onclick={saveSchoolYear}>Save school year</button>
+				{#if yearForm.id}<button onclick={() => (yearForm = { id: 0, label: '', starts_on: '', ends_on: '' })}>Cancel edit</button>{/if}
+			</div>
+		</div>
+
+		<div class="panel" role="tabpanel" aria-labelledby="settings-tab-database"
 				hidden={settingsTab !== 'database'}>
 				<h2>Database backend</h2>
 				<p class="muted small">

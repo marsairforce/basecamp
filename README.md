@@ -137,7 +137,7 @@ Two workflows:
 
 - **Teacher**: levels with breadcrumbs — Teacher (classroom list)
   → classroom (description, Google Classroom link, floor, room
-  number, student roster) → student (parents + coverage). Add
+  number, student roster) → student (details, parents, bank-ledger report card, coverage summary). Add
   student opens an add/edit view with Student | Parent left tabs:
   pick a waiting Janus student, create a profile (Janus account
   linked later from Edit student → Janus account; the PIN starts
@@ -145,6 +145,15 @@ Two workflows:
   Janus username or email; then add the parent the same three
   ways. When the parent logs in, their child is already there.
   Levels are hash deep-links (`#teacher/classroom/3/student/7`).
+- **Ledger**: assigned skills (teacher/parent, pending rows visible
+  before attempt) and self/plan sets share one chronological
+  report-card table — who assigned, dates, time, score. It belongs
+  to the student across classrooms/years; deleting a classroom
+  never deletes history.
+- **School years**: Settings → School years (site admin) sets up
+  years like `2026-2027` (seeded); classrooms pick a year, the
+  teacher list filters by year and splits Current classes /
+  Previous classes (closed = complete, read-only, reopenable).
 - **Parent**: Parent view → add a child by picking a waiting Janus
   student, or invite by username/email. No teacher needed.
 

@@ -166,3 +166,33 @@ provisioning (Bowser bug, 2026-12-25). Janus cannot grant roles for us yet (API 
 introspection credentials; no provisioning API; signup is Phase 2
 design), so claim applies the association and reports
 `janus_grant: "manual"` — the seam is `grant_role_via_janus`.
+
+## 2026-12-25 — Bank-ledger report card belongs to the student
+
+**Pattern.** Student detail (teacher + parent) is one chronological
+ledger table derived from recorded rows: assignments
+(`recommendations`, source teacher|parent, assigning classroom
+snapshotted as context) merged with the completed set that
+fulfilled them, pending assignments visible before attempt, and
+self/plan sets as their own rows (who, assigned, attempted, time,
+score). The ledger attaches to the **student**, across classrooms
+and years — next year's class inherits the report. Roster removal
+and classroom deletion delete membership only, never attempts,
+sets, or assignments. Coverage demotes to summary counts by
+subject + subject/state filter with unseen hidden by default;
+mastery state stays visible without the full skill menu.
+Pre-ledger rows keep unknown source/score as `—`, never fabricated.
+
+## 2026-12-25 — School years and closed classrooms
+
+**Pattern.** Site admin sets up school years in Settings
+(label `2026-2027`, start/end dates; seeded once at startup, not
+in a migration, so wizard targets stay empty). Every classroom
+belongs to a year (picker required, list shows/filters year,
+existing classrooms adopted into the seeded year). A classroom
+can be marked complete/closed at year end: read-only (no roster
+changes, edits, invites, or new assignments), reopenable, listed
+under Previous classes while Current classes is the default tab.
+Closing/deleting a classroom never touches student history —
+the ledger follows the student, with classroom + school year
+snapshotted on assignment rows as context.

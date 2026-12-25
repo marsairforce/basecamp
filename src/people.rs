@@ -68,20 +68,35 @@ pub struct ClassroomRow {
     google_classroom_url: String,
     floor: String,
     room_number: String,
+    school_year_id: i64,
+    school_year_label: String,
+    status: String,
 }
 
 async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<ClassroomRow> {
-    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT name, teacher_sub, description, google_classroom_url, floor, room_number \
-         FROM classrooms WHERE id = $1")
+    let row: Option<(String, String, String, String, String, String, i64, String, String)> =
+        sqlx::query_as(
+        "SELECT c.name, c.teacher_sub, c.description, c.google_classroom_url, \
+         c.floor, c.room_number, c.school_year_id, COALESCE(y.label, ''), c.status \
+         FROM classrooms c LEFT JOIN school_years y ON y.id = c.school_year_id \
+         WHERE c.id = $1")
         .bind(id).fetch_optional(&st.pool).await.ok().flatten();
     match row {
-        Some((name, teacher_sub, description, google_classroom_url, floor, room_number))
+        Some((name, teacher_sub, description, google_classroom_url, floor,
+              room_number, school_year_id, school_year_label, status))
             if is_site(u) || teacher_sub == u.sub =>
             Some(ClassroomRow { name, teacher_sub, description,
-                google_classroom_url, floor, room_number }),
+                google_classroom_url, floor, room_number,
+                school_year_id, school_year_label, status }),
         _ => None,
     }
+}
+
+fn check_open(room: &ClassroomRow) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if room.status == "closed" {
+        Err(err(StatusCode::CONFLICT,
+            "this classroom is closed (complete) — reopen it to make changes"))
+    } else { Ok(()) }
 }
 
 /// A classroom link is rendered as an <a href> in the teacher
@@ -97,30 +112,118 @@ fn valid_classroom_url(url: &str) -> bool {
     }
 }
 
+
+// ---------- school years (site admin sets up, teacher picks) ----------
+
+/// Label is YYYY-YYYY with consecutive years; dates ISO and
+/// start before end. Pure, so the rules are unit-tested.
+fn valid_school_year(label: &str, starts_on: &str, ends_on: &str) -> bool {
+    let parts: Vec<&str> = label.split('-').collect();
+    if parts.len() != 2 { return false; }
+    let (Ok(a), Ok(b)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>())
+        else { return false };
+    if parts[0].len() != 4 || parts[1].len() != 4 || b != a + 1 { return false; }
+    let date_ok = |d: &str| d.len() == 10
+        && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-'
+        && d.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit());
+    date_ok(starts_on) && date_ok(ends_on) && starts_on < ends_on
+}
+
+#[derive(Deserialize)]
+pub struct SchoolYearBody {
+    label: String,
+    starts_on: String,
+    ends_on: String,
+}
+
+pub async fn list_school_years(State(st): State<AppState>) -> ApiResult {
+    let rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(
+        "SELECT y.id, y.label, y.starts_on, y.ends_on, CAST(COUNT(c.id) AS BIGINT) \
+         FROM school_years y LEFT JOIN classrooms c ON c.school_year_id = y.id \
+         GROUP BY y.id, y.label, y.starts_on, y.ends_on ORDER BY y.label DESC",
+    ).fetch_all(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "school_years": rows.iter().map(|r| serde_json::json!({
+        "id": r.0, "label": r.1, "starts_on": r.2, "ends_on": r.3,
+        "classroom_count": r.4 })).collect::<Vec<_>>() })))
+}
+
+fn check_year_body(b: &SchoolYearBody) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if valid_school_year(b.label.trim(), b.starts_on.trim(), b.ends_on.trim()) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::BAD_REQUEST,
+            "school year needs a label like 2026-2027 and start/end dates (start first)"))
+    }
+}
+
+pub async fn create_school_year(State(st): State<AppState>,
+    Json(b): Json<SchoolYearBody>) -> ApiResult {
+    check_year_body(&b)?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO school_years (label, starts_on, ends_on, created_at) \
+         VALUES ($1, $2, $3, $4) RETURNING id")
+        .bind(b.label.trim()).bind(b.starts_on.trim()).bind(b.ends_on.trim())
+        .bind(auth::now()).fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn update_school_year(State(st): State<AppState>, Path(id): Path<i64>,
+    Json(b): Json<SchoolYearBody>) -> ApiResult {
+    check_year_body(&b)?;
+    let done = sqlx::query(
+        "UPDATE school_years SET label = $1, starts_on = $2, ends_on = $3 WHERE id = $4")
+        .bind(b.label.trim()).bind(b.starts_on.trim()).bind(b.ends_on.trim()).bind(id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    if done.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "school year not found"));
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_school_year(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM classrooms WHERE school_year_id = $1")
+        .bind(id).fetch_one(&st.pool).await.unwrap_or(0);
+    if used > 0 {
+        return Err(err(StatusCode::CONFLICT,
+            "classrooms use this school year — move them first"));
+    }
+    sqlx::query("DELETE FROM school_years WHERE id = $1")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 // ---------- classrooms ----------
 
 pub async fn list_classrooms(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
-    type Row = (i64, String, i64, String, String, String, String);
+    type Row = (i64, String, i64, String, String, String, String, i64, String, String);
     let rows: Vec<Row> = if is_site(&u) {
         sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
-            c.google_classroom_url, c.floor, c.room_number FROM classrooms c \
+            c.google_classroom_url, c.floor, c.room_number, c.school_year_id, \
+            COALESCE(y.label, ''), c.status FROM classrooms c \
             LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
-            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, c.room_number \
-            ORDER BY c.name")
+            LEFT JOIN school_years y ON y.id = c.school_year_id \
+            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, \
+            c.room_number, c.school_year_id, y.label, c.status \
+            ORDER BY y.label DESC, c.name")
             .fetch_all(&st.pool).await.unwrap_or_default()
     } else {
         sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
-            c.google_classroom_url, c.floor, c.room_number FROM classrooms c \
+            c.google_classroom_url, c.floor, c.room_number, c.school_year_id, \
+            COALESCE(y.label, ''), c.status FROM classrooms c \
             LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
+            LEFT JOIN school_years y ON y.id = c.school_year_id \
             WHERE c.teacher_sub = $1 \
-            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, c.room_number \
-            ORDER BY c.name")
+            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, \
+            c.room_number, c.school_year_id, y.label, c.status \
+            ORDER BY y.label DESC, c.name")
             .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
     };
     Ok(Json(serde_json::json!({ "classrooms": rows.iter().map(|r| serde_json::json!({
         "id": r.0, "name": r.1, "student_count": r.2, "description": r.3,
-        "google_classroom_url": r.4, "floor": r.5, "room_number": r.6
+        "google_classroom_url": r.4, "floor": r.5, "room_number": r.6,
+        "school_year_id": r.7, "school_year_label": r.8, "status": r.9
     })).collect::<Vec<_>>() })))
 }
 
@@ -131,11 +234,21 @@ pub struct ClassroomBody {
     #[serde(default)] google_classroom_url: String,
     #[serde(default)] floor: String,
     #[serde(default)] room_number: String,
+    #[serde(default)] school_year_id: i64,
 }
 
-fn check_classroom_body(b: &ClassroomBody) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+async fn check_classroom_body(st: &AppState, b: &ClassroomBody)
+    -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     if b.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "classroom name is required"));
+    }
+    // Every classroom belongs to a school year (picker in UI).
+    let year_ok: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM school_years WHERE id = $1")
+        .bind(b.school_year_id).fetch_one(&st.pool).await.unwrap_or(0);
+    if year_ok == 0 {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "pick a school year for this classroom"));
     }
     if !valid_classroom_url(b.google_classroom_url.trim()) {
         return Err(err(StatusCode::BAD_REQUEST,
@@ -146,14 +259,14 @@ fn check_classroom_body(b: &ClassroomBody) -> Result<(), (StatusCode, Json<serde
 
 pub async fn create_classroom(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<ClassroomBody>) -> ApiResult {
-    check_classroom_body(&b)?;
+    check_classroom_body(&st, &b).await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO classrooms (name, teacher_sub, created_at, description, \
-         google_classroom_url, floor, room_number) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id")
+         google_classroom_url, floor, room_number, school_year_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id")
         .bind(b.name.trim()).bind(&u.sub).bind(auth::now())
         .bind(b.description.trim()).bind(b.google_classroom_url.trim())
-        .bind(b.floor.trim()).bind(b.room_number.trim())
+        .bind(b.floor.trim()).bind(b.room_number.trim()).bind(b.school_year_id)
         .fetch_one(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -161,17 +274,42 @@ pub async fn create_classroom(State(st): State<AppState>,
 pub async fn update_classroom(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
     Json(b): Json<ClassroomBody>) -> ApiResult {
+    let Some(room) = own_classroom(&st, &u, id).await else {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    };
+    check_open(&room)?;
+    check_classroom_body(&st, &b).await?;
+    sqlx::query("UPDATE classrooms SET name = $1, description = $2, \
+                 google_classroom_url = $3, floor = $4, room_number = $5, \
+                 school_year_id = $6 WHERE id = $7")
+        .bind(b.name.trim()).bind(b.description.trim())
+        .bind(b.google_classroom_url.trim()).bind(b.floor.trim())
+        .bind(b.room_number.trim()).bind(b.school_year_id).bind(id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ClassroomStatusBody { status: String }
+
+/// Close (complete) or reopen a classroom. Closed = read-only:
+/// no roster changes, edits, invites, or new assignments;
+/// history and student ledgers stay intact.
+pub async fn set_classroom_status(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<ClassroomStatusBody>) -> ApiResult {
     if own_classroom(&st, &u, id).await.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     }
-    check_classroom_body(&b)?;
-    sqlx::query("UPDATE classrooms SET name = $1, description = $2, \
-                 google_classroom_url = $3, floor = $4, room_number = $5 WHERE id = $6")
-        .bind(b.name.trim()).bind(b.description.trim())
-        .bind(b.google_classroom_url.trim()).bind(b.floor.trim())
-        .bind(b.room_number.trim()).bind(id)
+    let (status, closed_at) = match b.status.as_str() {
+        "closed" => ("closed", auth::now()),
+        "active" => ("active", 0),
+        _ => return Err(err(StatusCode::BAD_REQUEST, "status must be active or closed")),
+    };
+    sqlx::query("UPDATE classrooms SET status = $1, closed_at = $2 WHERE id = $3")
+        .bind(status).bind(closed_at).bind(id)
         .execute(&st.pool).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({ "ok": true, "status": status })))
 }
 
 pub async fn delete_classroom(State(st): State<AppState>,
@@ -179,6 +317,9 @@ pub async fn delete_classroom(State(st): State<AppState>,
     if own_classroom(&st, &u, id).await.is_none() {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     }
+    // The ledger belongs to the student, not the classroom:
+// deleting a classroom/roster row never deletes attempts,
+// sets, or assignments — they follow the student.
     let _ = sqlx::query("DELETE FROM classroom_students WHERE classroom_id = $1")
         .bind(id).execute(&st.pool).await;
     let _ = sqlx::query("UPDATE invites SET classroom_id = NULL WHERE classroom_id = $1")
@@ -220,6 +361,8 @@ pub async fn classroom_detail(State(st): State<AppState>,
         "description": room.description,
         "google_classroom_url": room.google_classroom_url,
         "floor": room.floor, "room_number": room.room_number,
+        "school_year_id": room.school_year_id,
+        "school_year_label": room.school_year_label, "status": room.status,
         "students": students })))
 }
 
@@ -232,6 +375,7 @@ pub async fn roster_add(State(st): State<AppState>,
     let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     };
+    check_open(&room)?;
     // Teacher adds only students already on their roster (or any,
     // for site admin): no fishing other families' children into
     // a classroom by guessing ids.
@@ -251,9 +395,10 @@ pub async fn roster_add(State(st): State<AppState>,
 
 pub async fn roster_remove(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path((id, student_id)): Path<(i64, i64)>) -> ApiResult {
-    if own_classroom(&st, &u, id).await.is_none() {
+    let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
-    }
+    };
+    check_open(&room)?;
     sqlx::query("DELETE FROM classroom_students WHERE classroom_id = $1 AND student_id = $2")
         .bind(id).bind(student_id).execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -484,9 +629,10 @@ pub async fn create_invite(State(st): State<AppState>,
                 return Err(err(StatusCode::FORBIDDEN, "parents and teachers only"));
             }
             if let Some(cid) = b.classroom_id {
-                if own_classroom(&st, &u, cid).await.is_none() {
+                let Some(room) = own_classroom(&st, &u, cid).await else {
                     return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
-                }
+                };
+                check_open(&room)?;
             }
             // Create the placeholder student profile now (PIN set
             // by inviter) so practice can start before the Janus
@@ -820,4 +966,13 @@ mod tests {
         assert!(!valid_classroom_url("classroom.google.com"));
         assert!(!valid_classroom_url("https://exa mple.ca"));
     }
+    #[test]
+    fn valid_school_year_rules() {
+        assert!(valid_school_year("2026-2027", "2026-09-01", "2027-06-30"));
+        assert!(!valid_school_year("2026-2028", "2026-09-01", "2027-06-30"));
+        assert!(!valid_school_year("26-27", "2026-09-01", "2027-06-30"));
+        assert!(!valid_school_year("2026-2027", "2027-06-30", "2026-09-01"));
+        assert!(!valid_school_year("2026-2027", "Sep 2026", "2027-06-30"));
+    }
+
 }

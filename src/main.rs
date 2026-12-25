@@ -369,13 +369,13 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
             }));
         }
     }
-    let recs: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, skill, note FROM recommendations \
+    let recs: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, skill, note, source FROM recommendations \
          WHERE student_id = $1 AND done = 0 ORDER BY created_at DESC",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
-    let recommended: Vec<serde_json::Value> = recs.iter().filter_map(|(id, slug, note)| {
+    let recommended: Vec<serde_json::Value> = recs.iter().filter_map(|(id, slug, note, source)| {
         skills.iter().find(|s| &s.slug == slug).map(|s| serde_json::json!({
-            "id": id, "skill": skill_json(s, true), "note": note,
+            "id": id, "skill": skill_json(s, true), "note": note, "source": source,
         }))
     }).collect();
     let badges: Vec<String> = sqlx::query_scalar(
@@ -423,6 +423,11 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
 struct CompleteSet {
     skill: String,
     results: Vec<ItemResult>,
+    /// How the student got here: plan | self | teacher | parent.
+    /// Absent (old client) = self, unless a pending assignment for
+    /// this skill is fulfilled by the set (see below).
+    source: Option<String>,
+    recommendation_id: Option<i64>,
 }
 #[derive(Deserialize)]
 struct ItemResult {
@@ -447,6 +452,36 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let avg_ms = (body.results.iter().map(|r| r.ms.clamp(0, 120_000)).sum::<i64>()
         / items as i64).max(1);
     let t = auth::now();
+    // Ledger linkage: an explicit recommendation wins; otherwise a
+    // pending assignment for this skill is fulfilled by this set
+    // (the pre-ledger behaviour), so it becomes the ledger row's
+    // source. No pending assignment = plan/self as the client said.
+    let mut source = match body.source.as_deref() {
+        Some("plan") => "plan".to_string(),
+        _ => "self".to_string(),
+    };
+    let mut recommendation_id: i64 = 0;
+    let rec: Option<(i64, String)> = if let Some(rid) = body.recommendation_id.filter(|id| *id > 0) {
+        sqlx::query_as(
+            "SELECT id, source FROM recommendations \
+             WHERE id = $1 AND student_id = $2 AND skill = $3 AND done = 0",
+        ).bind(rid).bind(student_id).bind(&skill.slug)
+        .fetch_optional(&st.pool).await.ok().flatten()
+    } else {
+        // Prefer a pending assignment from the stated source
+        // (teacher shelf vs parent shelf), else the oldest.
+        sqlx::query_as(
+            "SELECT id, source FROM recommendations \
+             WHERE student_id = $1 AND skill = $2 AND done = 0 \
+             ORDER BY CASE WHEN source = $3 THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+        ).bind(student_id).bind(&skill.slug)
+        .bind(body.source.as_deref().unwrap_or(""))
+        .fetch_optional(&st.pool).await.ok().flatten()
+    };
+    if let Some((rid, rec_source)) = rec {
+        recommendation_id = rid;
+        source = if rec_source.is_empty() { "assigned".into() } else { rec_source };
+    }
     for r in &body.results {
         let _ = sqlx::query(
             "INSERT INTO attempts (student_id, skill, template, first_try_correct, \
@@ -538,15 +573,19 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         .fetch_one(&st.pool).await.unwrap_or(0.0);
         credit = credit.min((5.0 - used).max(0.0));
     }
-    sqlx::query(
+    let set_id: i64 = sqlx::query_scalar(
         "INSERT INTO sets_completed (student_id, skill, subject, items, accuracy, \
-         avg_ms, coins, credit_minutes, created_at, day) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+         avg_ms, coins, credit_minutes, created_at, day, source, recommendation_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
     ).bind(student_id).bind(&skill.slug).bind(&skill.subject).bind(items as i64)
     .bind(accuracy).bind(avg_ms).bind(coin_delta).bind(credit).bind(t).bind(auth::today())
-    .execute(&st.pool).await.map_err(db_err)?;
-    let _ = sqlx::query(
-        "UPDATE recommendations SET done = 1 WHERE student_id = $1 AND skill = $2 AND done = 0",
-    ).bind(student_id).bind(&skill.slug).execute(&st.pool).await;
+    .bind(&source).bind(recommendation_id)
+    .fetch_one(&st.pool).await.map_err(db_err)?;
+    if recommendation_id > 0 {
+        let _ = sqlx::query(
+            "UPDATE recommendations SET done = 1, done_at = $1, set_id = $2 WHERE id = $3",
+        ).bind(t).bind(set_id).bind(recommendation_id).execute(&st.pool).await;
+    }
 
     // Daily plan completion: credit targets met in both subjects.
     let goals: (i64, i64) = sqlx::query_as(
@@ -721,6 +760,86 @@ async fn check_linked(st: &AppState, user: &CurrentUser, student_id: i64,
     Ok(())
 }
 
+
+// ---------- bank-ledger report card ----------
+//
+// One chronological ledger per student, derived from recorded
+// rows only: assignments (recommendations) and completed sets.
+// An assignment fulfilled by a set is ONE row (assigned +
+// attempted); a pending assignment is a row before any attempt;
+// a set with no assignment is a self/plan row. Pre-ledger rows
+// keep unknown source/time/score as null — never fabricated.
+
+#[derive(Clone)]
+struct RecRow {
+    id: i64, skill: String, by_name: String, source: String,
+    note: String, done: bool, created_at: i64, done_at: i64, set_id: i64,
+    classroom_name: String,
+    school_year_label: String,
+}
+#[derive(Clone)]
+struct SetRow {
+    id: i64, skill: String, items: i64, accuracy: f64,
+    avg_ms: i64, created_at: i64, source: String, recommendation_id: i64,
+}
+
+fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
+    skill_name: &dyn Fn(&str) -> (String, String)) -> Vec<serde_json::Value>
+{
+    // (sort_at, row) — newest first; pending assignments sort by
+    // assigned date, attempted rows by attempt date.
+    let mut out: Vec<(i64, serde_json::Value)> = Vec::new();
+    let set_by_id = |id: i64| sets.iter().find(|x| x.id == id);
+    let mut claimed_sets: Vec<i64> = Vec::new();
+    for r in recs {
+        let (name, subject) = skill_name(&r.skill);
+        let set = if r.set_id > 0 { set_by_id(r.set_id) }
+            else { sets.iter().find(|x| x.recommendation_id == r.id) };
+        if let Some(set) = set { claimed_sets.push(set.id); }
+        let attempted_at = set.map(|x| x.created_at)
+            .or(if r.done_at > 0 { Some(r.done_at) } else { None });
+        let status = if set.is_some() || r.done { "done" } else { "pending" };
+        out.push((attempted_at.unwrap_or(r.created_at), serde_json::json!({
+            "kind": "assigned",
+            "source": if r.source.is_empty() { "assigned" } else { &r.source },
+            "skill": r.skill, "skill_name": name, "subject": subject,
+            "assigned_by": r.by_name,
+            "assigned_at": r.created_at,
+            "attempted_at": attempted_at,
+            "duration_ms": set.map(|x| x.avg_ms * x.items),
+            "score": set.map(|x| x.accuracy),
+            "items": set.map(|x| x.items),
+            "correct": set.map(|x| (x.accuracy * x.items as f64).round() as i64),
+            "status": status,
+            "note": r.note,
+            "classroom_name": r.classroom_name,
+            "school_year_label": r.school_year_label,
+        })));
+    }
+    for set in sets {
+        if claimed_sets.contains(&set.id) { continue; }
+        let (name, subject) = skill_name(&set.skill);
+        out.push((set.created_at, serde_json::json!({
+            "kind": "set",
+            "source": if set.source.is_empty() { "unknown" } else { &set.source },
+            "skill": set.skill, "skill_name": name, "subject": subject,
+            "assigned_by": serde_json::Value::Null,
+            "assigned_at": serde_json::Value::Null,
+            "attempted_at": set.created_at,
+            "duration_ms": set.avg_ms * set.items,
+            "score": set.accuracy,
+            "items": set.items,
+            "correct": (set.accuracy * set.items as f64).round() as i64,
+            "status": "done",
+            "note": "",
+            "classroom_name": "",
+            "school_year_label": "",
+        })));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
 async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
     let skills = load_skills(&st.pool).await.unwrap_or_default();
     let mastery = mastery_map(&st.pool, student_id).await;
@@ -750,7 +869,61 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
     let minutes: f64 = sqlx::query_scalar(
         "SELECT CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed WHERE student_id = $1",
     ).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0.0);
+    // Ledger: assignments + completed sets, newest first.
+    let rec_rows: Vec<(i64, String, String, String, String, i64, i64, i64, i64, String, String)> =
+        sqlx::query_as(
+            "SELECT r.id, r.skill, r.by_sub, r.source, r.note, r.done, \
+             r.created_at, r.done_at, r.set_id, r.classroom_name, r.school_year_label FROM recommendations r \
+             WHERE r.student_id = $1 ORDER BY r.created_at DESC LIMIT 200",
+        ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
+    let names: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT sub, display_name, username FROM app_users",
+    ).fetch_all(&st.pool).await.unwrap_or_default();
+    let name_of = |sub: &str| names.iter().find(|n| n.0 == sub)
+        .map(|n| if !n.1.is_empty() { n.1.clone() }
+                 else if !n.2.is_empty() { n.2.clone() }
+                 else { sub.to_string() })
+        .unwrap_or_else(|| sub.to_string());
+    let recs: Vec<RecRow> = rec_rows.into_iter().map(|r| RecRow {
+        id: r.0, skill: r.1, by_name: name_of(&r.2), source: r.3,
+        note: r.4, done: r.5 == 1, created_at: r.6, done_at: r.7, set_id: r.8,
+        classroom_name: r.9, school_year_label: r.10,
+    }).collect();
+    let set_rows: Vec<(i64, String, i64, f64, i64, i64, String, i64)> =
+        sqlx::query_as(
+            "SELECT id, skill, items, CAST(accuracy AS DOUBLE PRECISION), \
+             avg_ms, created_at, source, recommendation_id FROM sets_completed \
+             WHERE student_id = $1 ORDER BY created_at DESC LIMIT 200",
+        ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
+    let ledger_sets: Vec<SetRow> = set_rows.into_iter().map(|r| SetRow {
+        id: r.0, skill: r.1, items: r.2, accuracy: r.3, avg_ms: r.4,
+        created_at: r.5, source: r.6, recommendation_id: r.7,
+    }).collect();
+    let ledger = derive_ledger(&recs, &ledger_sets, &|slug| {
+        skills.iter().find(|s| s.slug == slug)
+            .map(|s| (s.name.clone(), s.subject.clone()))
+            .unwrap_or_else(|| (slug.to_string(), String::new()))
+    });
+    // Compact coverage by subject: state counts, not the menu.
+    let mut coverage_summary: Vec<serde_json::Value> = Vec::new();
+    for subject in ["mathematics", "language"] {
+        let in_subject: Vec<&Skill> = skills.iter()
+            .filter(|s| s.subject == subject).collect();
+        let count_state = |want: &str| in_subject.iter()
+            .filter(|s| mastery.get(&s.slug).map(|m| m.as_str())
+                .unwrap_or("unseen") == want).count();
+        coverage_summary.push(serde_json::json!({
+            "subject": subject,
+            "total": in_subject.len(),
+            "solid": count_state("solid"),
+            "practising": count_state("practising") + count_state("introduced"),
+            "shaky": count_state("shaky"),
+            "unseen": count_state("unseen"),
+        }));
+    }
     serde_json::json!({
+        "ledger": ledger,
+        "coverage_summary": coverage_summary,
         "skills": rows,
         "balance": balance(&st.pool, student_id).await,
         "streak": streak_of(&st.pool, student_id).await,
@@ -811,17 +984,42 @@ struct RecommendReq {
     student_id: i64,
     skill: String,
     note: Option<String>,
+    /// Assigning classroom (teacher flow): snapshot id+name on the
+    /// ledger row as context. The ledger belongs to the student;
+    /// the classroom is history, not ownership.
+    classroom_id: Option<i64>,
 }
 
 async fn recommend(st: &AppState, user: &CurrentUser, body: &RecommendReq,
-    table: &str, col: &str) -> ApiResult
+    table: &str, col: &str, source: &str) -> ApiResult
 {
     check_linked(st, user, body.student_id, table, col).await?;
+    // Snapshot the assigning classroom's name from the DB (never
+    // trust a client-sent name); parent assigns have none.
+    let (classroom_id, classroom_name, school_year_label) = match body.classroom_id.filter(|id| *id > 0) {
+        Some(cid) if source == "teacher" => {
+            let row: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT c.name, COALESCE(y.label, ''), c.status FROM classrooms c \
+                 LEFT JOIN school_years y ON y.id = c.school_year_id \
+                 WHERE c.id = $1 AND c.teacher_sub = $2",
+            ).bind(cid).bind(&user.sub).fetch_optional(&st.pool).await.ok().flatten();
+            match row {
+                Some((_, _, st_)) if st_ == "closed" =>
+                    return Err(err(StatusCode::CONFLICT,
+                        "this classroom is closed (complete) — no new assignments")),
+                Some((n, y, _)) => (cid, n, y),
+                None => (0, String::new(), String::new()),
+            }
+        }
+        _ => (0, String::new(), String::new()),
+    };
     sqlx::query(
-        "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at) \
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at, source, \
+         classroom_id, classroom_name, school_year_label) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     ).bind(body.student_id).bind(&body.skill).bind(&user.sub)
-    .bind(body.note.clone().unwrap_or_default()).bind(auth::now())
+    .bind(body.note.clone().unwrap_or_default()).bind(auth::now()).bind(source)
+    .bind(classroom_id).bind(classroom_name).bind(school_year_label)
     .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -829,12 +1027,12 @@ async fn recommend(st: &AppState, user: &CurrentUser, body: &RecommendReq,
 async fn parent_recommend(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
     Json(body): Json<RecommendReq>) -> ApiResult
 {
-    recommend(&st, &user, &body, "parent_links", "parent_sub").await
+    recommend(&st, &user, &body, "parent_links", "parent_sub", "parent").await
 }
 async fn teacher_assign(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
     Json(body): Json<RecommendReq>) -> ApiResult
 {
-    recommend(&st, &user, &body, "teacher_links", "teacher_sub").await
+    recommend(&st, &user, &body, "teacher_links", "teacher_sub", "teacher").await
 }
 
 #[derive(Deserialize)]
@@ -1358,8 +1556,8 @@ async fn seed_demo(pool: &Pool) -> anyhow::Result<()> {
         .execute(pool).await?;
     }
     sqlx::query(
-        "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at) \
-         VALUES ($1, 'number-bonds-20', 'demo-parent', 'Warm up with these!', $2)",
+        "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at, source) \
+         VALUES ($1, 'number-bonds-20', 'demo-parent', 'Warm up with these!', $2, 'parent')",
     ).bind(student_id).bind(t).execute(pool).await?;
     println!("seed: demo accounts created (student PIN 1234; parent/teacher/admin demo logins)");
     Ok(())
@@ -1524,6 +1722,23 @@ async fn main() -> anyhow::Result<()> {
     // First run only, either backend: seed + overlay into an empty
     // database; later boots never reload over live data.
     seed::seed_if_empty(&pool).await?;
+    // School years: seed 2026-2027 once (startup, not migration,
+    // so backend-wizard targets stay empty) and adopt any
+    // pre-year classrooms into it.
+    let years: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM school_years")
+        .fetch_one(&pool).await.unwrap_or(0);
+    if years == 0 {
+        let _ = sqlx::query(
+            "INSERT INTO school_years (label, starts_on, ends_on, created_at) \
+             VALUES ('2026-2027', '2026-09-01', '2027-06-30', $1) \
+             ON CONFLICT(label) DO NOTHING",
+        ).bind(auth::now()).execute(&pool).await;
+    }
+    let _ = sqlx::query(
+        "UPDATE classrooms SET school_year_id = \
+         (SELECT id FROM school_years WHERE label = '2026-2027') \
+         WHERE school_year_id = 0",
+    ).execute(&pool).await;
 
     let config = AuthConfig::from_env()?;
     let janus = config.mode == auth::AuthMode::Janus;
@@ -1594,7 +1809,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/content/words", get(content_words).post(content_word_add))
         .route("/api/content/reload", post(content_reload))
         .route("/api/content/export", get(content_export))
+        .route("/api/teacher/school-years", get(people::list_school_years))
+        .route("/api/admin/school-years", get(people::list_school_years).post(people::create_school_year))
+        .route("/api/admin/school-years/{id}", put(people::update_school_year).delete(people::delete_school_year))
         .route("/api/teacher/classrooms", get(people::list_classrooms).post(people::create_classroom))
+        .route("/api/teacher/classrooms/{id}/status", post(people::set_classroom_status))
         .route("/api/teacher/classrooms/{id}", get(people::classroom_detail)
             .put(people::update_classroom).delete(people::delete_classroom))
         .route("/api/teacher/classrooms/{id}/students", post(people::roster_add))
@@ -1634,4 +1853,73 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod ledger_tests {
+    use super::*;
+
+    fn rec(id: i64, source: &str, done: bool, set_id: i64) -> RecRow {
+        RecRow {
+            id, skill: "bonds".into(), by_name: "Ms T".into(),
+            source: source.into(), note: String::new(), done,
+            created_at: 100, done_at: if done { 200 } else { 0 },
+            set_id, classroom_name: "R4A".into(), school_year_label: "2026-2027".into(),
+        }
+    }
+    fn set(id: i64, source: &str, rec_id: i64, at: i64) -> SetRow {
+        SetRow {
+            id, skill: "bonds".into(), items: 10, accuracy: 0.8,
+            avg_ms: 3000, created_at: at, source: source.into(),
+            recommendation_id: rec_id,
+        }
+    }
+    fn name(_: &str) -> (String, String) {
+        ("Number bonds".into(), "mathematics".into())
+    }
+
+    #[test]
+    fn assigned_pending_row_before_attempt() {
+        let rows = derive_ledger(&[rec(1, "teacher", false, 0)], &[], &name);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "pending");
+        assert_eq!(rows[0]["source"], "teacher");
+        assert_eq!(rows[0]["assigned_by"], "Ms T");
+        assert_eq!(rows[0]["classroom_name"], "R4A");
+        assert!(rows[0]["attempted_at"].is_null());
+        assert!(rows[0]["score"].is_null());
+    }
+
+    #[test]
+    fn assigned_attempted_is_one_row_with_score_and_time() {
+        let rows = derive_ledger(
+            &[rec(1, "parent", true, 7)], &[set(7, "parent", 1, 200)], &name);
+        assert_eq!(rows.len(), 1, "assignment + set merge into one ledger row");
+        assert_eq!(rows[0]["status"], "done");
+        assert_eq!(rows[0]["attempted_at"], 200);
+        assert_eq!(rows[0]["duration_ms"], 30_000);
+        assert_eq!(rows[0]["correct"], 8);
+        assert_eq!(rows[0]["score"], 0.8);
+    }
+
+    #[test]
+    fn self_and_plan_sets_are_rows_newest_first() {
+        let rows = derive_ledger(&[], &[
+            set(1, "self", 0, 100), set(2, "plan", 0, 300), set(3, "", 0, 200),
+        ], &name);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["source"], "plan");
+        assert_eq!(rows[1]["source"], "unknown", "pre-ledger source stays unknown");
+        assert_eq!(rows[2]["source"], "self");
+        assert!(rows[2]["assigned_at"].is_null());
+    }
+
+    #[test]
+    fn legacy_done_assignment_shows_unknown_score() {
+        let rows = derive_ledger(&[rec(1, "", true, 0)], &[], &name);
+        assert_eq!(rows[0]["status"], "done");
+        assert_eq!(rows[0]["source"], "assigned");
+        assert!(rows[0]["score"].is_null());
+        assert!(rows[0]["duration_ms"].is_null());
+    }
 }
