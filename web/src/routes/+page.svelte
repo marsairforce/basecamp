@@ -3,6 +3,7 @@
 	import { api, post, put } from '../lib/api';
 	import { auth, refreshMe, hasRole } from '../lib/auth.svelte';
 	import AvatarPicker from '../lib/AvatarPicker.svelte';
+	import SegmentedRadio from '../lib/SegmentedRadio.svelte';
 
 	let view = $state('home');
 	let error = $state('');
@@ -1389,14 +1390,13 @@
 	{/if}
 	<div class="panel">
 		<h2>Add a child</h2>
-		<div class="row" role="group" aria-label="How to add a child">
-			<button class:active={parentChildPath === 'create'}
-				onclick={() => (parentChildPath = 'create')}>Create / pick</button>
-			<button class:active={parentChildPath === 'username'}
-				onclick={() => (parentChildPath = 'username')}>Invite by username</button>
-			<button class:active={parentChildPath === 'email'}
-				onclick={() => (parentChildPath = 'email')}>Invite by email</button>
-		</div>
+		<SegmentedRadio name="parent-child-path" ariaLabel="How to add a child"
+			bind:value={parentChildPath}
+			options={[
+				{ value: 'create', label: 'Create / pick' },
+				{ value: 'username', label: 'Invite username' },
+				{ value: 'email', label: 'Invite email' }
+			]} />
 		{#if parentChildPath === 'create'}
 			<div class="row">
 				<input placeholder="Name" bind:value={newStudent.display_name} />
@@ -1639,16 +1639,14 @@
 						</div>
 					{:else}
 						<h2>Add a student to {classroom.name}</h2>
-						<div class="row" role="group" aria-label="How to add a student">
-							<button class:active={classStudentPath === 'unlinked'}
-								onclick={() => (classStudentPath = 'unlinked')}>Pick waiting Janus student</button>
-							<button class:active={classStudentPath === 'create'}
-								onclick={() => (classStudentPath = 'create')}>Create profile</button>
-							<button class:active={classStudentPath === 'username'}
-								onclick={() => (classStudentPath = 'username')}>Invite by username</button>
-							<button class:active={classStudentPath === 'email'}
-								onclick={() => (classStudentPath = 'email')}>Invite by email</button>
-						</div>
+						<SegmentedRadio name="class-student-path" ariaLabel="How to add a student"
+							bind:value={classStudentPath}
+							options={[
+								{ value: 'unlinked', label: 'Pick existing' },
+								{ value: 'create', label: 'Create profile' },
+								{ value: 'username', label: 'Invite username' },
+								{ value: 'email', label: 'Invite email' }
+							]} />
 						<div class="edit-form">
 							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
 							<label>Avatar <AvatarPicker bind:value={classStudentForm.avatar} /></label>
@@ -1719,14 +1717,13 @@
 							<p class="muted">No parent linked yet.</p>
 						{/if}
 						<h3>Add a parent</h3>
-						<div class="row" role="group" aria-label="How to add a parent">
-							<button class:active={parentPath === 'known'}
-								onclick={() => (parentPath = 'known')}>Pick known parent</button>
-							<button class:active={parentPath === 'username'}
-								onclick={() => (parentPath = 'username')}>Invite by username</button>
-							<button class:active={parentPath === 'email'}
-								onclick={() => (parentPath = 'email')}>Invite by email</button>
-						</div>
+						<SegmentedRadio name="parent-path" ariaLabel="How to add a parent"
+							bind:value={parentPath}
+							options={[
+								{ value: 'known', label: 'Pick existing' },
+								{ value: 'username', label: 'Invite username' },
+								{ value: 'email', label: 'Invite email' }
+							]} />
 						<div class="edit-form">
 							{#if parentPath === 'known'}
 								<label>Known parent
