@@ -14,6 +14,8 @@ make lint      # fmt + clippy + svelte-check only
 make sbom      # CycloneDX SBOMs into sbom/ (gitignored)
 make cve       # CVE scan; CVE_FAIL_ON=critical make cve to soften
 make docker    # docker compose build
+make deps-check  # outdated + vulnerable? report only
+make deps-update # update lockfiles, re-scan, run tests
 scripts/ci.sh --docker   # CI plus docker build
 ```
 
@@ -55,3 +57,12 @@ deliberately not used: it is the one piece locked to GitHub.
 `scripts/cve-scan.sh`, archive `sbom/*.json`. Zero logic in Jenkins.
 The same three commands drop into a Gogs webhook job or a GitHub Actions
 workflow unchanged if either is ever wanted.
+
+## Periodic dependency hygiene
+
+`scripts/update-deps.sh --check` answers "am I now vulnerable?" plus
+what is outdated, changing nothing. Without `--check` it updates
+lockfiles (`cargo update`; `npm update --package-lock-only`, ranges in
+`package.json` untouched unless `--ranges`), re-runs the CVE scan and
+tests, and shows the lockfile diff stat for review before committing.
+It refuses to run over uncommitted lockfile changes.
