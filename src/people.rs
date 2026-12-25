@@ -193,13 +193,14 @@ pub async fn classroom_detail(State(st): State<AppState>,
     let Some(room) = own_classroom(&st, &u, id).await else {
         return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
     };
-    let kids: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT p.id, p.display_name, p.avatar, p.janus_sub FROM classroom_students cs \
+    let kids: Vec<(i64, String, String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT p.id, p.display_name, p.avatar, p.janus_sub, p.pin_hash, p.created_at \
+         FROM classroom_students cs \
          JOIN profiles p ON p.id = cs.student_id \
          WHERE cs.classroom_id = $1 ORDER BY p.display_name")
         .bind(id).fetch_all(&st.pool).await.unwrap_or_default();
     let mut students = Vec::new();
-    for (sid, display_name, avatar, janus_sub) in kids {
+    for (sid, display_name, avatar, janus_sub, pin_hash, created_at) in kids {
         let parents: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT pl.parent_sub, COALESCE(u.username, ''), COALESCE(u.display_name, '') \
              FROM parent_links pl LEFT JOIN app_users u ON u.sub = pl.parent_sub \
@@ -208,6 +209,9 @@ pub async fn classroom_detail(State(st): State<AppState>,
         students.push(serde_json::json!({
             "id": sid, "display_name": display_name, "avatar": avatar,
             "janus_linked": !auth::is_placeholder_sub(&janus_sub),
+            // Status only — the PIN value/hash never leaves the server.
+            "pin_set": pin_hash.is_some(),
+            "created_at": created_at,
             "parents": parents.iter().map(|p| serde_json::json!({
                 "sub": p.0, "username": p.1, "display_name": p.2 })).collect::<Vec<_>>(),
         }));

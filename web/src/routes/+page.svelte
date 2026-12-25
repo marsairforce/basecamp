@@ -1626,6 +1626,23 @@
 				Edit student</button>
 		</div>
 		<div class="panel">
+			<h2>Student details</h2>
+			<table>
+				<tbody>
+					<tr><th>Display name</th><td>{rosterStudent.display_name}</td></tr>
+					<tr><th>Avatar</th><td>{rosterStudent.avatar}</td></tr>
+					<tr><th>PIN</th><td>{rosterStudent.pin_set ? 'set' : 'not set'}</td></tr>
+					<tr><th>Janus account</th><td>
+						{#if rosterStudent.janus_linked}<span class="chip">linked</span>
+						{:else}<span class="muted">waiting to be linked</span>{/if}</td></tr>
+					<tr><th>Classroom</th><td>{classroom.name}</td></tr>
+					{#if rosterStudent.created_at}
+						<tr><th>Created</th><td>{fmtWhen(rosterStudent.created_at)}</td></tr>
+					{/if}
+				</tbody>
+			</table>
+		</div>
+		<div class="panel">
 			<h2>Parents</h2>
 			{#if rosterStudent.parents?.length}
 				<table>
@@ -1661,11 +1678,9 @@
 			</div>
 			<div class="panel">
 				<h2>Actions</h2>
-				<h3>Reset PIN</h3>
-				<div class="row">
-					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
-					<button onclick={() => doResetPin('teacher')}>Reset</button>
-				</div>
+				<!-- Assigning work is a teacher action on the read-only
+				     detail; credential changes (Reset PIN) live in
+				     Edit student → Student tab with the tombstone. -->
 				<h3>Assign a set</h3>
 				<div class="row">
 					<select bind:value={recommendSkill}>
