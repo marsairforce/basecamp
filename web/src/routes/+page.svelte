@@ -75,6 +75,12 @@
 		{ display_name: '', avatar: '🦊', username: '', email: '', pin: '', janus_sub: '' });
 	let parentPath = $state<'known' | 'username' | 'email'>('known');
 	let parentForm = $state({ sub: '', username: '', email: '', display_name: '' });
+	// Set after a parent is linked/invited in the Parent tab:
+	// drives the success state with its 'Add another parent'
+	// loop button. A student can have several parents, so
+	// adding one is a repeatable step, not a finish line.
+	let parentAdded = $state('');
+	let parentAddedFor = $state(0); // roster student it belongs to
 	let knownParents = $state<any[]>([]);
 	let parentsError = $state('');
 	let invites = $state<any[]>([]);
@@ -681,8 +687,8 @@
 				await post(`/api/teacher/classrooms/${classroom.id}/students`,
 					{ student_id: sid });
 				msg = classStudentPath === 'unlinked'
-					? 'Student linked and added to the classroom. Now add a parent.'
-					: 'Student created and added to the classroom. Now add a parent.';
+					? 'Student linked and added to the classroom. Now add their parents.'
+					: 'Student created and added to the classroom. Now add their parents.';
 			} else {
 				if (classStudentPath === 'username' && !f.username.trim())
 					throw new Error('Username is required for a username invite.');
@@ -698,7 +704,7 @@
 					pin: f.pin
 				});
 				sid = inv.student_id;
-				msg = 'Invite created — copy the link below and send it yourself. Basecamp sends no email. Now add a parent.';
+				msg = 'Invite created — copy the link below and send it yourself. Basecamp sends no email. Now add their parents.';
 			}
 			classStudentForm = { display_name: '', avatar: '🦊', username: '', email: '', pin: '', janus_sub: '' };
 			await loadTeacherData();
@@ -724,22 +730,43 @@
 	}
 	// Three paths to a parent for the selected roster student:
 	// link a known parent now, or invite by username / email.
+	// Either way the form resets to its default mode and the
+	// success state offers 'Add another parent', because a
+	// student commonly has more than one.
+	function resetParentForm() {
+		parentPath = 'known';
+		parentForm = { sub: '', username: '', email: '', display_name: '' };
+	}
+	async function addAnotherParent() {
+		resetParentForm();
+		parentAdded = ''; parentAddedFor = 0;
+		await tick();
+		const el = document.getElementById('add-parent-heading');
+		el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		el?.focus({ preventScroll: true });
+	}
 	async function addParentToStudent() {
 		await guard(async () => {
 			if (!rosterStudentId) throw new Error('Open a student first.');
 			const f = parentForm;
+			const studentName = rosterStudent?.display_name ?? 'this student';
 			if (parentPath === 'known') {
 				if (!f.sub) throw new Error('Pick a known parent first.');
+				const picked = knownParents.find((p: any) => p.sub === f.sub);
 				await post('/api/people/link-parent',
 					{ student_id: rosterStudentId, parent_sub: f.sub });
-				parentForm = { sub: '', username: '', email: '', display_name: '' };
+				resetParentForm();
 				await refreshClassroom();
+				parentAddedFor = rosterStudentId;
+				parentAdded = `${picked?.display_name || picked?.username || 'Parent'} linked — they can now see ${studentName}.`;
 				notice = 'Parent linked.';
 			} else {
 				if (parentPath === 'username' && !f.username.trim())
 					throw new Error('Username is required for a username invite.');
 				if (parentPath === 'email' && !f.email.trim())
 					throw new Error('Email is required for an email invite.');
+				const who = f.display_name.trim()
+					|| (parentPath === 'username' ? f.username.trim() : f.email.trim());
 				await createInvite({
 					role: 'parent',
 					username: parentPath === 'username' ? f.username.trim() : undefined,
@@ -747,8 +774,10 @@
 					display_name: f.display_name.trim() || undefined,
 					student_id: rosterStudentId
 				});
-				parentForm = { sub: '', username: '', email: '', display_name: '' };
+				resetParentForm();
 				await refreshClassroom();
+				parentAddedFor = rosterStudentId;
+				parentAdded = `Invite created for ${who} — copy the link in the Invites panel below and send it yourself. Claiming links them to ${studentName}.`;
 				notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
 			}
 		});
@@ -1632,7 +1661,7 @@
 					onclick={() => (teacherTab = 'student')}>🧒 Student</button>
 				<button role="tab" aria-selected={teacherTab === 'parent'}
 					class:active={teacherTab === 'parent'}
-					onclick={() => (teacherTab = 'parent')}>👨‍👩‍👧 Parent</button>
+					onclick={() => (teacherTab = 'parent')}>👨‍👩‍👧 Parents</button>
 			</div>
 			<div class="settings-content">
 				<div class="panel" role="tabpanel" hidden={teacherTab !== 'student'}>
@@ -1718,28 +1747,61 @@
 
 				<div class="panel" role="tabpanel" hidden={teacherTab !== 'parent'}>
 					{#if teacherLevel === 'add-student' || !rosterStudent}
-						<h2>Parent</h2>
+						<h2>Parents</h2>
 						<p class="muted">Add the student first — then this tab links
-							or invites their parent. You will land here automatically.</p>
+							or invites their parents (more than one is normal).
+							You will land here automatically.</p>
 					{:else}
-						<h2>Parents of {rosterStudent.display_name}</h2>
-						{#if rosterStudent.parents?.length}
+						{@const pendingParents = invites.filter((i: any) =>
+							i.role === 'parent' && i.student_id === rosterStudentId
+							&& i.status === 'pending')}
+						{@const parentCount = (rosterStudent.parents?.length ?? 0)
+							+ pendingParents.length}
+						<h2>Parents of {rosterStudent.display_name}
+							{#if parentCount}<span class="chip">{parentCount}</span>{/if}</h2>
+						<p class="muted">A student can have more than one parent
+							or guardian — add as many as needed; each linked
+							parent sees {rosterStudent.display_name} when they
+							log in.</p>
+						{#if parentCount}
 							<table>
-								<thead><tr><th>Parent</th><th>Username</th><th></th></tr></thead>
+								<thead><tr><th>Parent</th><th>Username / email</th>
+									<th>Status</th><th></th></tr></thead>
 								<tbody>
-									{#each rosterStudent.parents as p}
+									{#each rosterStudent.parents ?? [] as p}
 										<tr>
 											<td>{p.display_name || p.username || p.sub}</td>
 											<td>{p.username || '—'}</td>
+											<td><span class="chip">linked</span></td>
 											<td><button onclick={() => unlinkParent(rosterStudentId, p.sub)}>Unlink</button></td>
+										</tr>
+									{/each}
+									{#each pendingParents as inv}
+										<tr>
+											<td>{inv.display_name || inv.username || inv.email}</td>
+											<td>{inv.email || inv.username || '—'}</td>
+											<td><span class="chip">invited</span></td>
+											<td><button onclick={() => revokeInvite(inv.id)}>Revoke invite</button></td>
 										</tr>
 									{/each}
 								</tbody>
 							</table>
 						{:else}
-							<p class="muted">No parent linked yet.</p>
+							<p class="muted">No parent linked or invited yet.</p>
 						{/if}
-						<h3 class="form-section form-divider">Add a parent — how they join</h3>
+						{#if parentAdded && parentAddedFor === rosterStudentId}
+							<div class="invite-link" role="status">
+								<p>✓ {parentAdded}</p>
+								<div class="row">
+									<button class="primary" onclick={addAnotherParent}>
+										Add another parent</button>
+									<button onclick={() => { parentAdded = ''; parentAddedFor = 0; }}>
+										That's everyone</button>
+								</div>
+							</div>
+						{/if}
+						<h3 class="form-section form-divider" id="add-parent-heading"
+							tabindex="-1">{parentCount ? 'Add another parent' : 'Add a parent'} — how they join</h3>
 						<SegmentedRadio name="parent-path" ariaLabel="How to add a parent"
 							bind:value={parentPath}
 							options={[
@@ -1749,16 +1811,22 @@
 							]} />
 						<div class="edit-form">
 							{#if parentPath === 'known'}
+								{@const linkableParents = knownParents.filter((p: any) =>
+									!(rosterStudent.parents ?? []).some((x: any) => x.sub === p.sub))}
 								<label>Known parent
 									{#if parentsError}
 										<span class="muted">Known parents are not available right now ({parentsError}).</span>
-									{:else if knownParents.length}
+									{:else if linkableParents.length}
 										<select bind:value={parentForm.sub}>
 											<option value="">Pick a parent…</option>
-											{#each knownParents as p}
+											{#each linkableParents as p}
 												<option value={p.sub}>{p.display_name || p.username} ({p.username || p.sub})</option>
 											{/each}
 										</select>
+									{:else if knownParents.length}
+										<span class="muted">Every known parent is already
+											linked to {rosterStudent.display_name} — invite
+											another by username or email.</span>
 									{:else}
 										<span class="muted">No known parents yet — invite by username or email.</span>
 									{/if}
