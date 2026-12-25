@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { api, post, put } from '../lib/api';
 	import { auth, refreshMe, hasRole } from '../lib/auth.svelte';
 
@@ -49,6 +49,42 @@
 	let recommendSkill = $state('');
 	let resetPin = $state('');
 
+	// classrooms / invites / people linking. Every loader here
+	// soft-fails into an *_error note so the rest of the parent /
+	// teacher view (and the standalone demo) keeps working when
+	// these endpoints are unavailable.
+	let classrooms = $state<any[]>([]);
+	let classroomsError = $state('');
+	let classroom = $state<any>(null); // detail {id,name,students:[…]}
+	let newClassroomName = $state('');
+	let renameClassroomName = $state('');
+	let rosterAddId = $state(0); // existing roster student to add
+	let rosterStudentId = $state(0); // selected student in detail
+	let classStudentPath = $state<'unlinked' | 'username' | 'email'>('unlinked');
+	let classStudentForm = $state(
+		{ display_name: '', username: '', email: '', pin: '', janus_sub: '' });
+	let parentPath = $state<'known' | 'username' | 'email'>('known');
+	let parentForm = $state({ sub: '', username: '', email: '', display_name: '' });
+	let knownParents = $state<any[]>([]);
+	let parentsError = $state('');
+	let invites = $state<any[]>([]);
+	let invitesError = $state('');
+	// The one-time invite link: held in memory only, shown once
+	// after creation, gone on dismiss/reload (the invites table
+	// deliberately never carries the link again).
+	let lastInvite = $state<any>(null);
+	let inviteCopied = $state(false);
+	let parentChildPath = $state<'create' | 'username' | 'email'>('create');
+	let parentInviteForm = $state(
+		{ display_name: '', username: '', email: '', pin: '' });
+
+	// Invite claim: ?invite=TOKEN is stashed in sessionStorage and
+	// stripped from the URL on load, so it survives the Janus
+	// login redirect in this tab without lingering in history.
+	const INVITE_KEY = 'basecamp_invite_token';
+	let pendingInvite = $state(false);
+	let claimError = $state('');
+
 	// content / admin
 	let contentSkills = $state<any[]>([]);
 	let contentWords = $state<any[]>([]);
@@ -89,9 +125,54 @@
 
 	const item = $derived(playing?.items?.[idx]);
 
+	function captureInviteToken() {
+		try {
+			const u = new URL(location.href);
+			const t = u.searchParams.get('invite');
+			if (t) {
+				sessionStorage.setItem(INVITE_KEY, t);
+				u.searchParams.delete('invite');
+				history.replaceState(null, '', u.pathname + u.search + u.hash);
+			}
+			pendingInvite = !!sessionStorage.getItem(INVITE_KEY);
+		} catch { /* storage unavailable: claim just won't persist */ }
+	}
+	// Claim a stashed invite when signed in as a real (non-PIN)
+	// account. Runs on load (covers returning from Janus login)
+	// and after a standalone demo login. A no-access account can
+	// still claim — that may be exactly what grants the link.
+	async function tryClaimInvite() {
+		let token = '';
+		try { token = sessionStorage.getItem(INVITE_KEY) || ''; } catch { /* noop */ }
+		if (!token || !auth.me?.user || auth.me.user.auth_method === 'pin') return;
+		try {
+			const r = await post('/api/invites/claim', { token });
+			try { sessionStorage.removeItem(INVITE_KEY); } catch { /* noop */ }
+			pendingInvite = false;
+			claimError = '';
+			notice = `Invite claimed — you are linked as ${r.role}.` +
+				(r.student_id ? ' The student is on your list below.' : '') +
+				' If the role itself is missing, a Janus admin still has to grant it there.';
+			await refreshMe();
+		} catch (e: any) {
+			// Keep the token: the banner offers a retry / dismiss
+			// instead of silently dropping someone's invite.
+			claimError = e.message;
+		}
+	}
+	function dismissInvite() {
+		try { sessionStorage.removeItem(INVITE_KEY); } catch { /* noop */ }
+		pendingInvite = false;
+		claimError = '';
+	}
+
 	onMount(async () => {
+		captureInviteToken();
 		await refreshMe();
-		route();
+		await tryClaimInvite();
+		const claimNotice = notice;
+		await route();
+		if (claimNotice) notice = claimNotice;
 		window.addEventListener('hashchange', () => {
 			// Deep link into Settings, e.g. #settings/database.
 			if (location.hash.startsWith('#settings') && hasRole('site_admin')
@@ -107,18 +188,21 @@
 		} catch (e: any) { error = e.message; }
 	});
 
-	function route() {
+	// Returns the view loader's promise so callers that must keep
+	// a notice alive across the load (invite claim) can await it;
+	// everyone else fire-and-forgets as before.
+	function route(): Promise<void> | undefined {
 		if (!auth.me?.user) { view = 'home'; return; }
 		if (!auth.me.has_access) { view = 'noaccess'; return; }
-		if (hasRole('student') && auth.me.user.auth_method === 'pin') loadStudent();
-		else if (hasRole('parent')) loadParent();
-		else if (hasRole('teacher')) loadTeacher();
-		else if (hasRole('content_admin')) loadContent();
+		if (hasRole('student') && auth.me.user.auth_method === 'pin') return loadStudent();
+		else if (hasRole('parent')) return loadParent();
+		else if (hasRole('teacher')) return loadTeacher();
+		else if (hasRole('content_admin')) return loadContent();
 		else if (hasRole('site_admin')) {
 			// Honour a #settings/... deep link on first load.
-			loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
+			return loadSettings(location.hash.includes('database') ? 'database' : 'profiles');
 		}
-		else if (hasRole('student')) loadStudent();
+		else if (hasRole('student')) return loadStudent();
 		else view = 'home';
 	}
 
@@ -176,7 +260,10 @@
 		await guard(async () => {
 			await post('/api/login/demo', { role });
 			await refreshMe();
-			route();
+			await tryClaimInvite();
+			const claimNotice = notice;
+			await route();
+			if (claimNotice) notice = claimNotice;
 		});
 	}
 
@@ -311,6 +398,7 @@
 			}
 			await loadRewards();
 			await loadUnlinked('parent');
+			await loadInvites();
 			view = 'parent';
 		});
 	}
@@ -373,6 +461,235 @@
 		});
 	}
 
+	// ----- classrooms / invites / people -----
+	async function loadClassrooms() {
+		try {
+			const r = await api('/api/teacher/classrooms');
+			classrooms = r.classrooms ?? [];
+			classroomsError = '';
+		} catch (e: any) { classrooms = []; classroomsError = e.message; }
+	}
+	async function loadInvites() {
+		try {
+			const r = await api('/api/people/invites');
+			invites = r.invites ?? [];
+			invitesError = '';
+		} catch (e: any) { invites = []; invitesError = e.message; }
+	}
+	async function loadKnownParents() {
+		try {
+			const r = await api('/api/people/parents');
+			knownParents = r.parents ?? [];
+			parentsError = '';
+		} catch (e: any) { knownParents = []; parentsError = e.message; }
+	}
+	async function fetchClassroom(id: number) {
+		classroom = await api(`/api/teacher/classrooms/${id}`);
+		renameClassroomName = classroom.name;
+		if (!classroom.students?.some((s: any) => s.id === rosterStudentId)) {
+			rosterStudentId = classroom.students?.[0]?.id ?? 0;
+		}
+	}
+	async function openClassroom(id: number) {
+		await guard(async () => {
+			await fetchClassroom(id);
+			await loadKnownParents();
+			await loadUnlinked('teacher');
+		});
+	}
+	async function refreshClassroom() {
+		await loadClassrooms();
+		if (classroom) await fetchClassroom(classroom.id);
+	}
+	async function createClassroom() {
+		await guard(async () => {
+			if (!newClassroomName.trim()) throw new Error('Give the classroom a name first.');
+			const r = await post('/api/teacher/classrooms', { name: newClassroomName.trim() });
+			newClassroomName = '';
+			await loadClassrooms();
+			if (r.id) { await fetchClassroom(r.id); await loadKnownParents(); }
+			notice = 'Classroom created.';
+		});
+	}
+	async function renameClassroom() {
+		await guard(async () => {
+			if (!renameClassroomName.trim()) throw new Error('Give the classroom a name first.');
+			await put(`/api/teacher/classrooms/${classroom.id}`,
+				{ name: renameClassroomName.trim() });
+			await refreshClassroom();
+			notice = 'Classroom renamed.';
+		});
+	}
+	async function deleteClassroom() {
+		if (!confirm(`Delete classroom “${classroom.name}”? Students and their work stay; only the classroom grouping goes.`)) return;
+		await guard(async () => {
+			await api(`/api/teacher/classrooms/${classroom.id}`, { method: 'DELETE' });
+			classroom = null;
+			await loadClassrooms();
+			notice = 'Classroom deleted.';
+		});
+	}
+	async function removeFromClassroom(studentId: number) {
+		await guard(async () => {
+			await api(`/api/teacher/classrooms/${classroom.id}/students/${studentId}`,
+				{ method: 'DELETE' });
+			await refreshClassroom();
+			notice = 'Removed from the classroom (their account and work stay).';
+		});
+	}
+	async function addExistingToClassroom() {
+		await guard(async () => {
+			if (!rosterAddId) throw new Error('Pick a roster student first.');
+			await post(`/api/teacher/classrooms/${classroom.id}/students`,
+				{ student_id: Number(rosterAddId) });
+			rosterAddId = 0;
+			await refreshClassroom();
+			notice = 'Student added to the classroom.';
+		});
+	}
+	// Create an invite and surface its link exactly once. The
+	// caller sets the final notice after its own reloads.
+	async function createInvite(payload: any) {
+		const r = await post('/api/people/invite', payload);
+		lastInvite = r.invite;
+		inviteCopied = false;
+		await loadInvites();
+		await tick();
+		document.getElementById('invite-link')
+			?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		return r.invite;
+	}
+	const inviteLink = $derived(lastInvite?.invite_url
+		? new URL(lastInvite.invite_url, location.origin).href : '');
+	async function copyInviteLink() {
+		try {
+			await navigator.clipboard.writeText(inviteLink);
+			inviteCopied = true;
+		} catch {
+			// Clipboard can be unavailable (plain http on the LAN):
+			// select the text so a manual copy is one keystroke.
+			const el = document.getElementById('invite-link-url') as HTMLInputElement | null;
+			el?.select();
+		}
+	}
+	async function revokeInvite(id: number) {
+		await guard(async () => {
+			await post(`/api/people/invites/${id}/revoke`, {});
+			if (lastInvite?.id === id) lastInvite = null;
+			await loadInvites();
+			notice = 'Invite revoked.';
+		});
+	}
+	// Three paths into a classroom: pick a Janus student already
+	// waiting (create/link profile + PIN, then enrol), or invite
+	// by username / by email (enrolment rides the invite).
+	async function addStudentToClassroom() {
+		await guard(async () => {
+			const f = classStudentForm;
+			if (!f.display_name.trim()) throw new Error('Display name is required.');
+			if (!f.pin) throw new Error('Set a PIN (4+ digits) so they can log in on a shared device.');
+			if (classStudentPath === 'unlinked') {
+				if (!f.janus_sub) throw new Error('Pick a Janus student waiting to be linked.');
+				const r = await post('/api/teacher/students', {
+					display_name: f.display_name.trim(), avatar: '🦊',
+					pin: f.pin, janus_sub: f.janus_sub
+				});
+				await post(`/api/teacher/classrooms/${classroom.id}/students`,
+					{ student_id: r.id });
+				classStudentForm = { display_name: '', username: '', email: '', pin: '', janus_sub: '' };
+				await loadTeacher();
+				notice = 'Student linked and added to the classroom.';
+			} else {
+				if (classStudentPath === 'username' && !f.username.trim())
+					throw new Error('Username is required for a username invite.');
+				if (classStudentPath === 'email' && !f.email.trim())
+					throw new Error('Email is required for an email invite.');
+				await createInvite({
+					role: 'student',
+					username: classStudentPath === 'username' ? f.username.trim() : undefined,
+					email: classStudentPath === 'email' ? f.email.trim() : undefined,
+					display_name: f.display_name.trim(),
+					classroom_id: classroom.id,
+					pin: f.pin
+				});
+				classStudentForm = { display_name: '', username: '', email: '', pin: '', janus_sub: '' };
+				await refreshClassroom();
+				notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
+			}
+		});
+	}
+	// Three paths to a parent for the selected roster student:
+	// link a known parent now, or invite by username / email.
+	async function addParentToStudent() {
+		await guard(async () => {
+			if (!rosterStudentId) throw new Error('Select a student in the roster first.');
+			const f = parentForm;
+			if (parentPath === 'known') {
+				if (!f.sub) throw new Error('Pick a known parent first.');
+				await post('/api/people/link-parent',
+					{ student_id: rosterStudentId, parent_sub: f.sub });
+				parentForm = { sub: '', username: '', email: '', display_name: '' };
+				await refreshClassroom();
+				notice = 'Parent linked.';
+			} else {
+				if (parentPath === 'username' && !f.username.trim())
+					throw new Error('Username is required for a username invite.');
+				if (parentPath === 'email' && !f.email.trim())
+					throw new Error('Email is required for an email invite.');
+				await createInvite({
+					role: 'parent',
+					username: parentPath === 'username' ? f.username.trim() : undefined,
+					email: parentPath === 'email' ? f.email.trim() : undefined,
+					display_name: f.display_name.trim() || undefined,
+					student_id: rosterStudentId
+				});
+				parentForm = { sub: '', username: '', email: '', display_name: '' };
+				await refreshClassroom();
+				notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
+			}
+		});
+	}
+	async function unlinkParent(studentId: number, parentSub: string) {
+		await guard(async () => {
+			await post('/api/people/unlink-parent',
+				{ student_id: studentId, parent_sub: parentSub });
+			await refreshClassroom();
+			notice = 'Parent unlinked.';
+		});
+	}
+	// Parent add-child, invite paths (beside create/pick): the
+	// claim links the student to this parent.
+	async function inviteChild() {
+		await guard(async () => {
+			const f = parentInviteForm;
+			if (!f.display_name.trim()) throw new Error('Display name is required.');
+			if (!f.pin) throw new Error('Set a PIN (4+ digits) so they can log in on a shared device.');
+			if (parentChildPath === 'username' && !f.username.trim())
+				throw new Error('Username is required for a username invite.');
+			if (parentChildPath === 'email' && !f.email.trim())
+				throw new Error('Email is required for an email invite.');
+			await createInvite({
+				role: 'student',
+				username: parentChildPath === 'username' ? f.username.trim() : undefined,
+				email: parentChildPath === 'email' ? f.email.trim() : undefined,
+				display_name: f.display_name.trim(),
+				pin: f.pin
+			});
+			parentInviteForm = { display_name: '', username: '', email: '', pin: '' };
+			notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
+		});
+	}
+	function fmtWhen(v: any): string {
+		if (v == null || v === '') return '—';
+		const d = typeof v === 'number'
+			? new Date(v < 1e12 ? v * 1000 : v) : new Date(v);
+		return isNaN(d.getTime()) ? String(v) : d.toLocaleString();
+	}
+	const rosterStudent = $derived(
+		classroom?.students?.find((s: any) => s.id === rosterStudentId) ?? null);
+	const addableRosterStudents = $derived((teacherData?.students ?? [])
+		.filter((c: any) => !classroom?.students?.some((s: any) => s.id === c.id)));
+
 	// ----- teacher / content / admin -----
 	async function loadTeacher() {
 		await guard(async () => {
@@ -381,6 +698,14 @@
 				selectedChild = teacherData.students[0].id;
 			}
 			await loadUnlinked('teacher');
+			await loadClassrooms();
+			await loadInvites();
+			if (classroom) {
+				// Keep an open classroom fresh across reloads; if
+				// it vanished (deleted), fall back to the list.
+				try { await fetchClassroom(classroom.id); }
+				catch { classroom = null; }
+			}
 			view = 'teacher';
 		});
 	}
@@ -479,6 +804,83 @@
 
 {#if error}<p class="error panel">{error}</p>{/if}
 {#if notice}<p class="good panel">{notice}</p>{/if}
+
+{#if pendingInvite}
+	<div class="panel invite-banner">
+		<h2>✉️ You have a Basecamp invite</h2>
+		{#if !auth.me?.user}
+			<p>Log in and the invite will be claimed automatically —
+				it is held in this tab while you sign in.</p>
+			{#if auth.me?.mode === 'janus'}
+				<a class="btn primary big" href="/auth/login">Log in with Janus</a>
+			{:else}
+				<p class="muted">Standalone demo: use a demo parent/teacher
+					login below and the invite claims itself.</p>
+			{/if}
+		{:else if auth.me.user.auth_method === 'pin'}
+			<p class="muted">Invites are claimed by a parent/teacher account,
+				not a student PIN login. Log out and sign in with Janus,
+				then open the invite link again.</p>
+		{:else}
+			{#if claimError}<p class="error">Claiming failed: {claimError}</p>{/if}
+			<p class="row">
+				<button class="primary" onclick={async () => {
+					await tryClaimInvite();
+					const claimNotice = notice;
+					await route();
+					if (claimNotice) notice = claimNotice;
+				}}>Claim invite</button>
+				<button onclick={dismissInvite}>Dismiss</button>
+			</p>
+		{/if}
+		{#if auth.me?.user?.auth_method === 'pin'}<p><button onclick={dismissInvite}>Dismiss invite</button></p>{/if}
+	</div>
+{/if}
+
+{#snippet invitesPanel()}
+	<div class="panel">
+		<h2>✉️ Invites</h2>
+		<p class="muted">Basecamp sends no email — copy each invite link
+			yourself and send it however you like. Claiming links the
+			person here, but a Janus admin must still grant their role
+			(student / parent / teacher) in Janus.</p>
+		{#if lastInvite}
+			<div class="invite-link" id="invite-link">
+				<p><strong>Invite link for {lastInvite.display_name || lastInvite.email || lastInvite.username || lastInvite.role}</strong>
+					— shown once, copy it now:</p>
+				<div class="row">
+					<input id="invite-link-url" readonly value={inviteLink}
+						onclick={(e) => e.currentTarget.select()} />
+					<button class="primary" onclick={copyInviteLink}>
+						{inviteCopied ? 'Copied ✓' : 'Copy link'}</button>
+					<button onclick={() => (lastInvite = null)}>Done</button>
+				</div>
+			</div>
+		{/if}
+		{#if invitesError}
+			<p class="muted">Invites are not available right now ({invitesError}).</p>
+		{:else if invites.length === 0}
+			<p class="muted">No invites yet.</p>
+		{:else}
+			<table>
+				<thead><tr><th>Role</th><th>Email / username</th><th>Status</th>
+					<th>Expires</th><th></th></tr></thead>
+				<tbody>
+					{#each invites as inv}
+						<tr>
+							<td>{inv.role}</td>
+							<td>{inv.email || inv.username || inv.display_name || '—'}{#if inv.display_name && (inv.email || inv.username)} <span class="muted">({inv.display_name})</span>{/if}</td>
+							<td><span class="chip">{inv.status}</span></td>
+							<td>{fmtWhen(inv.expires_at)}</td>
+							<td>{#if !['claimed', 'revoked', 'expired'].includes(inv.status)}
+								<button onclick={() => revokeInvite(inv.id)}>Revoke</button>{/if}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		{/if}
+	</div>
+{/snippet}
 
 {#if switcherViews.length && view !== 'player' && view !== 'home' && view !== 'noaccess'}
 	<nav class="row view-switcher" aria-label="Switch view">
@@ -877,29 +1279,220 @@
 		</div>
 	{/if}
 	<div class="panel">
-		<h2>Add a student</h2>
-		<div class="row">
-			<input placeholder="Name" bind:value={newStudent.display_name} />
-			<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
-			<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
-			{#if auth.me?.mode === 'janus'}
-				{#if unlinked.length}
-					<select aria-label="Janus student waiting to be linked"
-						onchange={(e) => pickUnlinked(e.currentTarget.value)}>
-						<option value="">Pick a Janus student…</option>
-						{#each unlinked as u}
-							<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
-						{/each}
-					</select>
-				{/if}
-				<input placeholder="…or Janus sub (grant student role there first)" bind:value={newStudent.janus_sub} />
-			{/if}
-			<button class="primary" onclick={() => addStudent('parent')}>Create</button>
+		<h2>Add a child</h2>
+		<div class="row" role="group" aria-label="How to add a child">
+			<button class:active={parentChildPath === 'create'}
+				onclick={() => (parentChildPath = 'create')}>Create / pick</button>
+			<button class:active={parentChildPath === 'username'}
+				onclick={() => (parentChildPath = 'username')}>Invite by username</button>
+			<button class:active={parentChildPath === 'email'}
+				onclick={() => (parentChildPath = 'email')}>Invite by email</button>
 		</div>
+		{#if parentChildPath === 'create'}
+			<div class="row">
+				<input placeholder="Name" bind:value={newStudent.display_name} />
+				<input placeholder="Avatar emoji" bind:value={newStudent.avatar} style="width:6rem" />
+				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={newStudent.pin} />
+				{#if auth.me?.mode === 'janus'}
+					{#if unlinked.length}
+						<select aria-label="Janus student waiting to be linked"
+							onchange={(e) => pickUnlinked(e.currentTarget.value)}>
+							<option value="">Pick a Janus student…</option>
+							{#each unlinked as u}
+								<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+							{/each}
+						</select>
+					{/if}
+					<input placeholder="…or Janus sub (grant student role there first)" bind:value={newStudent.janus_sub} />
+				{/if}
+				<button class="primary" onclick={() => addStudent('parent')}>Create</button>
+			</div>
+		{:else}
+			<p class="muted">Creates an invite link to copy and send yourself
+				(Basecamp sends no email). When they claim it, the student
+				is linked to you; a Janus admin must still grant the
+				student role in Janus.</p>
+			<div class="row">
+				<input placeholder="Display name" bind:value={parentInviteForm.display_name} />
+				{#if parentChildPath === 'username'}
+					<input placeholder="Janus username" bind:value={parentInviteForm.username} />
+				{:else}
+					<input placeholder="Email" type="email" bind:value={parentInviteForm.email} />
+				{/if}
+				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={parentInviteForm.pin} />
+				<button class="primary" onclick={inviteChild}>Create invite link</button>
+			</div>
+		{/if}
 	</div>
+	{@render invitesPanel()}
 
 {:else if view === 'teacher' && teacherData}
-	<h1>🍎 Teacher — class roster</h1>
+	<h1>🍎 Teacher</h1>
+	{#if !classroom}
+		<div class="panel">
+			<h2>Classrooms</h2>
+			{#if classroomsError}
+				<p class="muted">Classrooms are not available right now ({classroomsError}).
+					The roster below still works.</p>
+			{:else if classrooms.length === 0}
+				<p class="muted">No classrooms yet — create the first one below.</p>
+			{:else}
+				<table>
+					<thead><tr><th>Classroom</th><th>Students</th></tr></thead>
+					<tbody>
+						{#each classrooms as c}
+							<tr class="clickable" onclick={() => openClassroom(c.id)}>
+								<td>{c.name}</td><td>{c.student_count}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{/if}
+			<div class="row">
+				<input placeholder="New classroom name" bind:value={newClassroomName}
+					onkeydown={(e) => e.key === 'Enter' && createClassroom()} />
+				<button class="primary" onclick={createClassroom}>New classroom</button>
+			</div>
+		</div>
+	{:else}
+		<div class="panel">
+			<div class="row" style="justify-content:space-between">
+				<h2>{classroom.name}</h2>
+				<button onclick={() => (classroom = null)}>← All classrooms</button>
+			</div>
+			<div class="row">
+				<input aria-label="Classroom name" bind:value={renameClassroomName} />
+				<button onclick={renameClassroom}>Rename</button>
+				<button onclick={deleteClassroom}>Delete classroom</button>
+			</div>
+			{#if classroom.students?.length}
+				<table>
+					<thead><tr><th>Student</th><th>Parents</th><th></th></tr></thead>
+					<tbody>
+						{#each classroom.students as s}
+							<tr class="clickable" class:selected-row={s.id === rosterStudentId}
+								onclick={() => { rosterStudentId = s.id; selectedChild = s.id; }}>
+								<td>{s.avatar} {s.display_name}</td>
+								<td>
+									{#if s.parents?.length}
+										{#each s.parents as p}
+											<span class="chip">{p.display_name || p.username || p.sub}
+												<button class="chip-x" title="Unlink parent"
+													aria-label="Unlink {p.display_name || p.username || p.sub}"
+													onclick={(e) => { e.stopPropagation(); unlinkParent(s.id, p.sub); }}>✕</button>
+											</span>
+										{/each}
+									{:else}<span class="muted">none linked</span>{/if}
+								</td>
+								<td><button onclick={(e) => { e.stopPropagation(); removeFromClassroom(s.id); }}>Remove</button></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<p class="muted">No students in this classroom yet.</p>
+			{/if}
+
+			<h3>Add an existing roster student</h3>
+			{#if addableRosterStudents.length}
+				<div class="row">
+					<select bind:value={rosterAddId} aria-label="Roster student to add">
+						<option value={0}>Pick a student…</option>
+						{#each addableRosterStudents as c}
+							<option value={c.id}>{c.avatar} {c.display_name}</option>
+						{/each}
+					</select>
+					<button class="primary" onclick={addExistingToClassroom}>Add to classroom</button>
+				</div>
+			{:else}
+				<p class="muted">Everyone on your roster is already in this classroom.</p>
+			{/if}
+
+			<h3>Add a student</h3>
+			<div class="row" role="group" aria-label="How to add a student">
+				<button class:active={classStudentPath === 'unlinked'}
+					onclick={() => (classStudentPath = 'unlinked')}>Pick waiting Janus student</button>
+				<button class:active={classStudentPath === 'username'}
+					onclick={() => (classStudentPath = 'username')}>Invite by username</button>
+				<button class:active={classStudentPath === 'email'}
+					onclick={() => (classStudentPath = 'email')}>Invite by email</button>
+			</div>
+			<div class="row">
+				<input placeholder="Display name" bind:value={classStudentForm.display_name} />
+				{#if classStudentPath === 'unlinked'}
+					{#if unlinked.length}
+						<select aria-label="Janus student waiting to be linked"
+							onchange={(e) => {
+								const u = unlinked.find((x) => x.sub === e.currentTarget.value);
+								classStudentForm.janus_sub = u?.sub ?? '';
+								if (u && !classStudentForm.display_name)
+									classStudentForm.display_name = u.display_name || u.username || '';
+							}}>
+							<option value="">Pick a Janus student…</option>
+							{#each unlinked as u}
+								<option value={u.sub}>{u.display_name || u.username} ({u.username || u.sub})</option>
+							{/each}
+						</select>
+					{:else}
+						<span class="muted">No Janus students are waiting to be linked
+							{auth.me?.mode !== 'janus' ? '(standalone demo)' : ''} — invite by username or email instead.</span>
+					{/if}
+				{:else if classStudentPath === 'username'}
+					<input placeholder="Janus username" bind:value={classStudentForm.username} />
+				{:else}
+					<input placeholder="Email" type="email" bind:value={classStudentForm.email} />
+				{/if}
+				<input placeholder="PIN (4+ digits)" inputmode="numeric" bind:value={classStudentForm.pin} />
+				<button class="primary" onclick={addStudentToClassroom}>
+					{classStudentPath === 'unlinked' ? 'Link & add' : 'Create invite link'}</button>
+			</div>
+			{#if classStudentPath !== 'unlinked'}
+				<p class="muted">You get a link to copy and send yourself
+					(Basecamp sends no email); claiming enrols them here.
+					A Janus admin must still grant the student role in Janus.</p>
+			{/if}
+
+			<h3>Add a parent{#if rosterStudent} for {rosterStudent.display_name}{/if}</h3>
+			{#if !rosterStudent}
+				<p class="muted">Select a student in the roster above first.</p>
+			{:else}
+				<div class="row" role="group" aria-label="How to add a parent">
+					<button class:active={parentPath === 'known'}
+						onclick={() => (parentPath = 'known')}>Pick known parent</button>
+					<button class:active={parentPath === 'username'}
+						onclick={() => (parentPath = 'username')}>Invite by username</button>
+					<button class:active={parentPath === 'email'}
+						onclick={() => (parentPath = 'email')}>Invite by email</button>
+				</div>
+				<div class="row">
+					{#if parentPath === 'known'}
+						{#if parentsError}
+							<span class="muted">Known parents are not available right now ({parentsError}).</span>
+						{:else if knownParents.length}
+							<select bind:value={parentForm.sub} aria-label="Known parent">
+								<option value="">Pick a parent…</option>
+								{#each knownParents as p}
+									<option value={p.sub}>{p.display_name || p.username} ({p.username || p.sub})</option>
+								{/each}
+							</select>
+						{:else}
+							<span class="muted">No known parents yet — invite by username or email.</span>
+						{/if}
+					{:else}
+						<input placeholder="Display name (optional)" bind:value={parentForm.display_name} />
+						{#if parentPath === 'username'}
+							<input placeholder="Janus username" bind:value={parentForm.username} />
+						{:else}
+							<input placeholder="Email" type="email" bind:value={parentForm.email} />
+						{/if}
+					{/if}
+					<button class="primary" onclick={addParentToStudent}>
+						{parentPath === 'known' ? 'Link parent' : 'Create invite link'}</button>
+				</div>
+			{/if}
+		</div>
+	{/if}
+	<h2>Class roster</h2>
 	<div class="row">
 		<label>Student
 			<select bind:value={selectedChild}>
@@ -972,6 +1565,7 @@
 			<button class="primary" onclick={() => addStudent('teacher')}>Create</button>
 		</div>
 	</div>
+	{@render invitesPanel()}
 
 {:else if view === 'content'}
 	<h1>✏️ Content admin</h1>
@@ -1213,6 +1807,19 @@
 
 <style>
 	.view-switcher { margin-bottom: 1rem; }
+	.invite-banner { border-color: var(--accent); margin-bottom: 1rem; }
+	.invite-link {
+		border: 1px solid var(--accent); border-radius: 10px;
+		padding: 0.8rem 1rem; margin-bottom: 1rem; background: var(--panel-2);
+	}
+	.invite-link input { flex: 1 1 320px; font-family: var(--mono); font-size: 0.9rem; }
+	tr.selected-row { background: var(--panel-2); }
+	tr.selected-row td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+	.chip-x {
+		min-height: 0; padding: 0 0.15rem; border: none; background: none;
+		color: var(--muted); font-size: 0.85em;
+	}
+	.chip-x:hover { color: var(--danger); }
 	/* Header "Log in" menu scrolls here; clear the sticky header. */
 	.login-panel { scroll-margin-top: 4.5rem; }
 	.login-panel:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
