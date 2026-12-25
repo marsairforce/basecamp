@@ -148,3 +148,16 @@ the PIN, or end the student's own Janus session so
 back-channel logout kills the PIN sessions. Provisioning a
 Janus user from inside Basecamp is still link-by-sub/picker
 only.
+
+## 2026-12-24 — Invites are pending associations, not accounts
+
+Classrooms + invites: the invite row carries role intent and
+student/classroom intent, claimed by verified-email match, username
+match, or token link (single-use, 14-day expiry, revocable).
+Unverified email never auto-claims. Student invites create the
+placeholder profile (`invite-…` sub) up front so PIN/roster exist;
+claim rebinds it to the real sub, deleting the auto-created login
+profile. Janus cannot grant roles for us yet (API keys are
+introspection credentials; no provisioning API; signup is Phase 2
+design), so claim applies the association and reports
+`janus_grant: "manual"` — the seam is `grant_role_via_janus`.

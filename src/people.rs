@@ -1,0 +1,634 @@
+//! Classrooms, parent/student associations, and invites.
+//!
+//! Two workflows (Travis, 2026-12-24):
+//! A) Teacher: creates classrooms, roster students, links parents
+//!    so a parent logging in sees their child.
+//! B) Parent: creates/invites their own children, outside any
+//!    teacher supervision.
+//!
+//! Adding a person has three paths everywhere: pick a known
+//! Janus user, name a Janus username, or invite by email. An
+//! invite is a pending association (role + student/classroom
+//! intent) claimed on first Janus login by verified-email match,
+//! username match, or the unguessable token in the invite link.
+//! Janus today has no self-signup and no provisioning/grant API
+//! (Phase 2 design only), so Basecamp cannot create the Janus
+//! account or grant the role: claiming applies the local
+//! association, and an admin grants the role in Janus. Basecamp
+//! sends no email (no SMTP path); the inviter copies the link.
+
+use crate::auth::{self, CurrentUser};
+use crate::{db_err, err, hash_pin, ApiResult, AppState};
+use axum::{
+    extract::{Extension, Path, State},
+    http::StatusCode,
+    Json,
+};
+use serde::Deserialize;
+
+pub const INVITE_TTL_SECS: i64 = 14 * 24 * 3600;
+
+fn is_site(u: &CurrentUser) -> bool { u.has(auth::ROLE_SITE) }
+fn is_teacher(u: &CurrentUser) -> bool { u.has(auth::ROLE_TEACHER) || is_site(u) }
+fn is_parent(u: &CurrentUser) -> bool { u.has(auth::ROLE_PARENT) || is_site(u) }
+
+async fn linked(pool: &crate::db::Pool, table: &str, col: &str, sub: &str, student_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(&format!(
+        "SELECT COUNT(*) FROM {table} WHERE {col} = $1 AND student_id = $2"))
+        .bind(sub).bind(student_id).fetch_one(pool).await.unwrap_or(0) > 0
+}
+
+/// May this user manage associations for this student?
+/// Site admin: all. Parent: own linked children. Teacher: roster
+/// (teacher_links) or a student in one of their classrooms.
+async fn can_manage_student(st: &AppState, u: &CurrentUser, student_id: i64) -> bool {
+    if is_site(u) { return true; }
+    if u.has(auth::ROLE_PARENT)
+        && linked(&st.pool, "parent_links", "parent_sub", &u.sub, student_id).await {
+        return true;
+    }
+    if u.has(auth::ROLE_TEACHER) {
+        if linked(&st.pool, "teacher_links", "teacher_sub", &u.sub, student_id).await {
+            return true;
+        }
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM classroom_students cs \
+             JOIN classrooms c ON c.id = cs.classroom_id \
+             WHERE c.teacher_sub = $1 AND cs.student_id = $2")
+            .bind(&u.sub).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0);
+        if n > 0 { return true; }
+    }
+    false
+}
+
+async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<(String, String)> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT name, teacher_sub FROM classrooms WHERE id = $1")
+        .bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    match row {
+        Some((name, owner)) if is_site(u) || owner == u.sub => Some((name, owner)),
+        _ => None,
+    }
+}
+
+// ---------- classrooms ----------
+
+pub async fn list_classrooms(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    let rows: Vec<(i64, String, i64)> = if is_site(&u) {
+        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id) FROM classrooms c \
+            LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
+            GROUP BY c.id, c.name ORDER BY c.name")
+            .fetch_all(&st.pool).await.unwrap_or_default()
+    } else {
+        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id) FROM classrooms c \
+            LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
+            WHERE c.teacher_sub = $1 GROUP BY c.id, c.name ORDER BY c.name")
+            .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
+    };
+    Ok(Json(serde_json::json!({ "classrooms": rows.iter().map(|r| serde_json::json!({
+        "id": r.0, "name": r.1, "student_count": r.2 })).collect::<Vec<_>>() })))
+}
+
+#[derive(Deserialize)]
+pub struct ClassroomBody { name: String }
+
+pub async fn create_classroom(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<ClassroomBody>) -> ApiResult {
+    if b.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "classroom name is required"));
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO classrooms (name, teacher_sub, created_at) VALUES ($1, $2, $3) RETURNING id")
+        .bind(b.name.trim()).bind(&u.sub).bind(auth::now())
+        .fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn update_classroom(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<ClassroomBody>) -> ApiResult {
+    if own_classroom(&st, &u, id).await.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    }
+    if b.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "classroom name is required"));
+    }
+    sqlx::query("UPDATE classrooms SET name = $1 WHERE id = $2")
+        .bind(b.name.trim()).bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_classroom(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    if own_classroom(&st, &u, id).await.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    }
+    let _ = sqlx::query("DELETE FROM classroom_students WHERE classroom_id = $1")
+        .bind(id).execute(&st.pool).await;
+    let _ = sqlx::query("UPDATE invites SET classroom_id = NULL WHERE classroom_id = $1")
+        .bind(id).execute(&st.pool).await;
+    sqlx::query("DELETE FROM classrooms WHERE id = $1")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn classroom_detail(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    let Some((name, _)) = own_classroom(&st, &u, id).await else {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    };
+    let kids: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT p.id, p.display_name, p.avatar FROM classroom_students cs \
+         JOIN profiles p ON p.id = cs.student_id \
+         WHERE cs.classroom_id = $1 ORDER BY p.display_name")
+        .bind(id).fetch_all(&st.pool).await.unwrap_or_default();
+    let mut students = Vec::new();
+    for (sid, display_name, avatar) in kids {
+        let parents: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT pl.parent_sub, COALESCE(u.username, ''), COALESCE(u.display_name, '') \
+             FROM parent_links pl LEFT JOIN app_users u ON u.sub = pl.parent_sub \
+             WHERE pl.student_id = $1 ORDER BY u.display_name")
+            .bind(sid).fetch_all(&st.pool).await.unwrap_or_default();
+        students.push(serde_json::json!({
+            "id": sid, "display_name": display_name, "avatar": avatar,
+            "parents": parents.iter().map(|p| serde_json::json!({
+                "sub": p.0, "username": p.1, "display_name": p.2 })).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(Json(serde_json::json!({ "id": id, "name": name, "students": students })))
+}
+
+#[derive(Deserialize)]
+pub struct RosterBody { student_id: i64 }
+
+pub async fn roster_add(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<RosterBody>) -> ApiResult {
+    let Some((_, owner)) = own_classroom(&st, &u, id).await else {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    };
+    // Teacher adds only students already on their roster (or any,
+    // for site admin): no fishing other families' children into
+    // a classroom by guessing ids.
+    if !is_site(&u)
+        && !linked(&st.pool, "teacher_links", "teacher_sub", &u.sub, b.student_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "that student is not on your roster yet — create or invite them first"));
+    }
+    sqlx::query("INSERT INTO classroom_students (classroom_id, student_id) VALUES ($1, $2) \
+                 ON CONFLICT(classroom_id, student_id) DO NOTHING")
+        .bind(id).bind(b.student_id).execute(&st.pool).await.map_err(db_err)?;
+    let _ = sqlx::query("INSERT INTO teacher_links (teacher_sub, student_id) VALUES ($1, $2) \
+                 ON CONFLICT(teacher_sub, student_id) DO NOTHING")
+        .bind(&owner).bind(b.student_id).execute(&st.pool).await;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn roster_remove(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path((id, student_id)): Path<(i64, i64)>) -> ApiResult {
+    if own_classroom(&st, &u, id).await.is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+    }
+    sqlx::query("DELETE FROM classroom_students WHERE classroom_id = $1 AND student_id = $2")
+        .bind(id).bind(student_id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ---------- parent linking ----------
+
+pub async fn known_parents(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    if !is_teacher(&u) {
+        return Err(err(StatusCode::FORBIDDEN, "teachers only"));
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT sub, username, display_name, roles_json FROM app_users \
+         ORDER BY display_name, username")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let parents: Vec<_> = rows.into_iter().filter(|r| {
+        auth::normalize_roles(&serde_json::from_str::<Vec<String>>(&r.3).unwrap_or_default())
+            .iter().any(|x| x == auth::ROLE_PARENT)
+    }).map(|r| serde_json::json!({
+        "sub": r.0, "username": r.1, "display_name": r.2 })).collect();
+    Ok(Json(serde_json::json!({ "parents": parents })))
+}
+
+#[derive(Deserialize)]
+pub struct LinkParentBody { student_id: i64, parent_sub: String }
+
+pub async fn link_parent(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<LinkParentBody>) -> ApiResult {
+    if !can_manage_student(&st, &u, b.student_id).await {
+        return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+    }
+    if b.parent_sub.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "parent_sub is required"));
+    }
+    sqlx::query("INSERT INTO parent_links (parent_sub, student_id) VALUES ($1, $2) \
+                 ON CONFLICT(parent_sub, student_id) DO NOTHING")
+        .bind(b.parent_sub.trim()).bind(b.student_id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn unlink_parent(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<LinkParentBody>) -> ApiResult {
+    if !can_manage_student(&st, &u, b.student_id).await {
+        return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+    }
+    sqlx::query("DELETE FROM parent_links WHERE parent_sub = $1 AND student_id = $2")
+        .bind(b.parent_sub.trim()).bind(b.student_id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ---------- invites ----------
+
+#[derive(Deserialize)]
+pub struct InviteBody {
+    role: String,
+    email: Option<String>,
+    username: Option<String>,
+    display_name: Option<String>,
+    student_id: Option<i64>,
+    classroom_id: Option<i64>,
+    pin: Option<String>,
+}
+
+fn invite_json(r: &(i64, String, String, String, String, Option<i64>, Option<i64>,
+                     String, i64, i64, String), now: i64) -> serde_json::Value {
+    let status = if r.7 == "pending" && r.8 <= now { "expired" } else { &r.7 };
+    serde_json::json!({
+        "id": r.0, "role": r.1, "email": r.2, "username": r.3,
+        "display_name": r.4, "student_id": r.5, "classroom_id": r.6,
+        "status": status, "expires_at": r.8, "created_at": r.9,
+        "claimed_sub": r.10,
+    })
+}
+
+const INVITE_COLS: &str = "id, role_intent, email, username, display_name, \
+    student_id, classroom_id, status, expires_at, created_at, claimed_sub";
+
+pub async fn create_invite(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<InviteBody>) -> ApiResult {
+    let role = b.role.trim().to_string();
+    if !["parent", "student", "teacher"].contains(&role.as_str()) {
+        return Err(err(StatusCode::BAD_REQUEST, "role must be parent, student or teacher"));
+    }
+    let email = b.email.clone().unwrap_or_default().trim().to_lowercase();
+    let username = b.username.clone().unwrap_or_default().trim().to_string();
+    if email.is_empty() && username.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "give an email address or a Janus username to invite"));
+    }
+    if !email.is_empty() && !email.contains('@') {
+        return Err(err(StatusCode::BAD_REQUEST, "that does not look like an email address"));
+    }
+    // Scope: teachers/site invite anyone within their roster;
+    // parents invite their own child (student) or a co-parent
+    // for a child already linked to them.
+    let mut student_id = b.student_id;
+    match role.as_str() {
+        "teacher" => {
+            if !is_teacher(&u) {
+                return Err(err(StatusCode::FORBIDDEN, "only teachers invite teachers"));
+            }
+        }
+        "parent" => {
+            let Some(sid) = student_id else {
+                return Err(err(StatusCode::BAD_REQUEST,
+                    "a parent invite needs the student they belong to"));
+            };
+            if !can_manage_student(&st, &u, sid).await {
+                return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+            }
+        }
+        "student" => {
+            if !is_teacher(&u) && !is_parent(&u) {
+                return Err(err(StatusCode::FORBIDDEN, "parents and teachers only"));
+            }
+            if let Some(cid) = b.classroom_id {
+                if own_classroom(&st, &u, cid).await.is_none() {
+                    return Err(err(StatusCode::NOT_FOUND, "classroom not found"));
+                }
+            }
+            // Create the placeholder student profile now (PIN set
+            // by inviter) so practice can start before the Janus
+            // account exists; claim rebinds it to the real sub.
+            // PIN login fail-closes in Janus mode until claimed,
+            // because no app_users row carries the student role.
+            if student_id.is_none() {
+                let pin = b.pin.clone().unwrap_or_default();
+                if pin.len() < 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(err(StatusCode::BAD_REQUEST,
+                        "a student invite needs a PIN of at least 4 digits"));
+                }
+                let name = b.display_name.clone().unwrap_or_default();
+                if name.trim().is_empty() {
+                    return Err(err(StatusCode::BAD_REQUEST,
+                        "a student invite needs the student's name"));
+                }
+                let placeholder = format!("invite-{}", &auth::random_token()[..16]);
+                let pin_hash = hash_pin(&pin)
+                    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")))?;
+                let sid: i64 = sqlx::query_scalar(
+                    "INSERT INTO profiles (janus_sub, display_name, kind, pin_hash, created_at) \
+                     VALUES ($1, $2, 'student', $3, $4) RETURNING id")
+                    .bind(&placeholder).bind(name.trim()).bind(&pin_hash).bind(auth::now())
+                    .fetch_one(&st.pool).await.map_err(db_err)?;
+                let _ = sqlx::query("INSERT INTO goals (student_id) VALUES ($1) \
+                    ON CONFLICT(student_id) DO NOTHING").bind(sid).execute(&st.pool).await;
+                if u.has(auth::ROLE_PARENT) && !u.has(auth::ROLE_TEACHER) {
+                    let _ = sqlx::query("INSERT INTO parent_links (parent_sub, student_id) \
+                        VALUES ($1, $2) ON CONFLICT(parent_sub, student_id) DO NOTHING")
+                        .bind(&u.sub).bind(sid).execute(&st.pool).await;
+                }
+                if u.has(auth::ROLE_TEACHER) || is_site(&u) {
+                    let _ = sqlx::query("INSERT INTO teacher_links (teacher_sub, student_id) \
+                        VALUES ($1, $2) ON CONFLICT(teacher_sub, student_id) DO NOTHING")
+                        .bind(&u.sub).bind(sid).execute(&st.pool).await;
+                }
+                if let Some(cid) = b.classroom_id {
+                    let _ = sqlx::query("INSERT INTO classroom_students \
+                        (classroom_id, student_id) VALUES ($1, $2) \
+                        ON CONFLICT(classroom_id, student_id) DO NOTHING")
+                        .bind(cid).bind(sid).execute(&st.pool).await;
+                }
+                student_id = Some(sid);
+            } else if !can_manage_student(&st, &u, student_id.unwrap()).await {
+                return Err(err(StatusCode::FORBIDDEN, "not your student to manage"));
+            }
+        }
+        _ => unreachable!(),
+    }
+    let token = auth::random_token();
+    let now = auth::now();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO invites (token_hash, role_intent, email, username, display_name, \
+         student_id, classroom_id, inviter_sub, expires_at, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id")
+        .bind(auth::hash_token(&token)).bind(&role).bind(&email).bind(&username)
+        .bind(b.display_name.clone().unwrap_or_default().trim())
+        .bind(student_id).bind(b.classroom_id).bind(&u.sub)
+        .bind(now + INVITE_TTL_SECS).bind(now)
+        .fetch_one(&st.pool).await.map_err(db_err)?;
+    let base = st.auth.config.public_url.trim_end_matches('/');
+    let invite_url = format!("{base}/?invite={token}");
+    Ok(Json(serde_json::json!({ "ok": true, "invite": {
+        "id": id, "role": role, "email": email, "username": username,
+        "display_name": b.display_name.unwrap_or_default(),
+        "student_id": student_id, "classroom_id": b.classroom_id,
+        "status": "pending", "expires_at": now + INVITE_TTL_SECS,
+        "invite_url": invite_url,
+    }})))
+}
+
+pub async fn list_invites(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    let rows: Vec<(i64, String, String, String, String, Option<i64>, Option<i64>,
+                   String, i64, i64, String)> = if is_site(&u) {
+        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM invites ORDER BY id DESC LIMIT 100"))
+            .fetch_all(&st.pool).await.unwrap_or_default()
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT {INVITE_COLS} FROM invites WHERE inviter_sub = $1 ORDER BY id DESC LIMIT 100"))
+            .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
+    };
+    let now = auth::now();
+    Ok(Json(serde_json::json!({
+        "invites": rows.iter().map(|r| invite_json(r, now)).collect::<Vec<_>>() })))
+}
+
+pub async fn revoke_invite(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    let inviter: Option<String> = sqlx::query_scalar(
+        "SELECT inviter_sub FROM invites WHERE id = $1")
+        .bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    match inviter {
+        Some(owner) if is_site(&u) || owner == u.sub => {}
+        _ => return Err(err(StatusCode::NOT_FOUND, "invite not found")),
+    }
+    sqlx::query("UPDATE invites SET status = 'revoked' WHERE id = $1 AND status = 'pending'")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Apply one invite's association for the claiming sub. Returns
+/// Err(reason) without consuming the invite on a hard conflict.
+async fn apply_invite(pool: &crate::db::Pool, role: &str,
+    student_id: Option<i64>, classroom_id: Option<i64>, sub: &str)
+    -> Result<(), String> {
+    match role {
+        "parent" => {
+            if let Some(sid) = student_id {
+                sqlx::query("INSERT INTO parent_links (parent_sub, student_id) \
+                             VALUES ($1, $2) ON CONFLICT(parent_sub, student_id) DO NOTHING")
+                    .bind(sub).bind(sid).execute(pool).await
+                    .map_err(|e| format!("{e}"))?;
+            }
+        }
+        "student" => {
+            if let Some(sid) = student_id {
+                let current: Option<String> = sqlx::query_scalar(
+                    "SELECT janus_sub FROM profiles WHERE id = $1")
+                    .bind(sid).fetch_optional(pool).await.ok().flatten();
+                match current.as_deref() {
+                    Some(c) if c == sub => {}
+                    Some(c) if c.starts_with("invite-") || c.starts_with("local-") => {
+                        // If the claimer already has an auto-created
+                        // profile (first Janus login), it must go
+                        // before the placeholder can take the sub.
+                        let other: Option<i64> = sqlx::query_scalar(
+                            "SELECT id FROM profiles WHERE janus_sub = $1")
+                            .bind(sub).fetch_optional(pool).await.ok().flatten();
+                        if let Some(other_id) = other {
+                            if other_id != sid {
+                                let _ = sqlx::query(
+                                    "UPDATE sessions SET profile_id = $1 WHERE profile_id = $2")
+                                    .bind(sid).bind(other_id).execute(pool).await;
+                                sqlx::query("DELETE FROM profiles WHERE id = $1")
+                                    .bind(other_id).execute(pool).await
+                                    .map_err(|e| format!("{e}"))?;
+                            }
+                        }
+                        sqlx::query("UPDATE profiles SET janus_sub = $1 WHERE id = $2")
+                            .bind(sub).bind(sid).execute(pool).await
+                            .map_err(|e| format!("{e}"))?;
+                    }
+                    Some(_) => return Err(
+                        "that student profile is already bound to another Janus account".into()),
+                    None => return Err("student profile no longer exists".into()),
+                }
+                if let Some(cid) = classroom_id {
+                    let _ = sqlx::query("INSERT INTO classroom_students \
+                        (classroom_id, student_id) VALUES ($1, $2) \
+                        ON CONFLICT(classroom_id, student_id) DO NOTHING")
+                        .bind(cid).bind(sid).execute(pool).await;
+                }
+            }
+        }
+        _ => {} // teacher: association is the Janus grant itself
+    }
+    Ok(())
+}
+
+type InviteRow = (i64, String, Option<i64>, Option<i64>, String, i64);
+
+async fn claim_row(pool: &crate::db::Pool, row: &InviteRow, sub: &str)
+    -> Result<serde_json::Value, String> {
+    let (id, role, student_id, classroom_id, status, expires_at) = row;
+    if status != "pending" {
+        return Err(format!("invite already {status}"));
+    }
+    if *expires_at <= auth::now() {
+        return Err("invite has expired — ask for a fresh one".into());
+    }
+    apply_invite(pool, role, *student_id, *classroom_id, sub).await?;
+    // Single-use: only the first claim wins the status flip.
+    let flipped = sqlx::query(
+        "UPDATE invites SET status = 'claimed', claimed_sub = $1, claimed_at = $2 \
+         WHERE id = $3 AND status = 'pending'")
+        .bind(sub).bind(auth::now()).bind(id).execute(pool).await
+        .map_err(|e| format!("{e}"))?;
+    if flipped.rows_affected() == 0 {
+        return Err("invite was just claimed by someone else".into());
+    }
+    // Role-grant plug-in point: when Janus grows a scoped
+    // grant-role API (see README "Janus gap"), this is where the
+    // claim fulfils the role intent server-to-server. Today it
+    // is a deliberate no-op: the association is applied, the
+    // Janus grant remains an admin step, and the response says
+    // so instead of pretending.
+    let grant = grant_role_via_janus(role, sub).await;
+    Ok(serde_json::json!({ "ok": true, "role": role, "student_id": student_id,
+        "janus_grant": grant }))
+}
+
+/// Seam for the future Janus scoped grant-role permission.
+/// Design (for Travis to approve Janus-side): an app API key
+/// scoped `grant:own-roles` may grant only its own application's
+/// non-admin roles, seat-cap respected, audited, ideally only
+/// fulfilling a pending invite. Janus API keys today are user
+/// credentials for introspection only — no write API accepts
+/// them — so this returns "manual" until that exists.
+async fn grant_role_via_janus(_role: &str, _sub: &str) -> &'static str {
+    "manual"
+}
+
+#[derive(Deserialize)]
+pub struct ClaimBody { token: String }
+
+pub async fn claim_invite(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<ClaimBody>) -> ApiResult {
+    // Token possession is the proof: it also covers the case
+    // where the invitee's verified email differs from the invite.
+    let row: Option<InviteRow> = sqlx::query_as(
+        "SELECT id, role_intent, student_id, classroom_id, status, expires_at \
+         FROM invites WHERE token_hash = $1")
+        .bind(auth::hash_token(b.token.trim()))
+        .fetch_optional(&st.pool).await.ok().flatten();
+    let Some(row) = row else {
+        return Err(err(StatusCode::NOT_FOUND, "invite not found"));
+    };
+    claim_row(&st.pool, &row, &u.sub).await
+        .map(Json)
+        .map_err(|m| err(StatusCode::CONFLICT, &m))
+}
+
+/// Auto-claim on Janus login: verified-email match or username
+/// match. Unverified email never auto-claims (squatting).
+pub async fn claim_matching_invites(pool: &crate::db::Pool, sub: &str,
+    username: &str, email: &str, email_verified: bool) -> anyhow::Result<usize> {
+    let email = email.trim().to_lowercase();
+    let rows: Vec<InviteRow> = sqlx::query_as(
+        "SELECT id, role_intent, student_id, classroom_id, status, expires_at \
+         FROM invites WHERE status = 'pending' AND expires_at > $1 AND ( \
+           ($2 <> '' AND username = $2) OR ($3 <> '' AND email = $3))")
+        .bind(auth::now())
+        .bind(username)
+        .bind(if email_verified { email.as_str() } else { "" })
+        .fetch_all(pool).await?;
+    let mut claimed = 0;
+    for row in &rows {
+        if claim_row(pool, row, sub).await.is_ok() { claimed += 1; }
+    }
+    Ok(claimed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn test_pool() -> crate::db::Pool {
+        crate::db::test_pool().await
+    }
+
+    async fn seed_student(pool: &crate::db::Pool, sub: &str) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO profiles (janus_sub, display_name, kind, created_at) \
+             VALUES ($1, 'Kid', 'student', 1) RETURNING id")
+            .bind(sub).fetch_one(pool).await.unwrap()
+    }
+
+    async fn seed_invite(pool: &crate::db::Pool, role: &str, email: &str,
+        username: &str, student_id: Option<i64>, expires_at: i64) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO invites (token_hash, role_intent, email, username, \
+             student_id, inviter_sub, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 'teacher-1', $6, 1) RETURNING id")
+            .bind(auth::hash_token(&format!("tok-{email}-{username}-{role}")))
+            .bind(role).bind(email).bind(username).bind(student_id).bind(expires_at)
+            .fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn verified_email_claim_links_parent() {
+        let pool = test_pool().await;
+        let sid = seed_student(&pool, "invite-abc").await;
+        seed_invite(&pool, "parent", "mom@example.ca", "", Some(sid),
+            auth::now() + 3600).await;
+        // Unverified email must not claim.
+        assert_eq!(claim_matching_invites(&pool, "sub-mom", "mom",
+            "mom@example.ca", false).await.unwrap(), 0);
+        assert_eq!(claim_matching_invites(&pool, "sub-mom", "mom",
+            "Mom@Example.ca", true).await.unwrap(), 1);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM parent_links WHERE parent_sub = 'sub-mom' AND student_id = $1")
+            .bind(sid).fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 1);
+        // Single-use: second login claims nothing.
+        assert_eq!(claim_matching_invites(&pool, "sub-mom", "mom",
+            "mom@example.ca", true).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn username_claim_rebinds_student_and_expired_refused() {
+        let pool = test_pool().await;
+        let sid = seed_student(&pool, "invite-xyz").await;
+        seed_invite(&pool, "student", "", "kiddo", Some(sid),
+            auth::now() + 3600).await;
+        seed_invite(&pool, "parent", "late@example.ca", "", Some(sid),
+            auth::now() - 10).await;
+        assert_eq!(claim_matching_invites(&pool, "sub-kid", "kiddo", "", false)
+            .await.unwrap(), 1);
+        let bound: String = sqlx::query_scalar(
+            "SELECT janus_sub FROM profiles WHERE id = $1")
+            .bind(sid).fetch_one(&pool).await.unwrap();
+        assert_eq!(bound, "sub-kid");
+        assert_eq!(claim_matching_invites(&pool, "sub-late", "late",
+            "late@example.ca", true).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_invite_never_claims() {
+        let pool = test_pool().await;
+        let sid = seed_student(&pool, "invite-r").await;
+        let id = seed_invite(&pool, "parent", "dad@example.ca", "", Some(sid),
+            auth::now() + 3600).await;
+        sqlx::query("UPDATE invites SET status = 'revoked' WHERE id = $1")
+            .bind(id).execute(&pool).await.unwrap();
+        assert_eq!(claim_matching_invites(&pool, "sub-dad", "dad",
+            "dad@example.ca", true).await.unwrap(), 0);
+    }
+}

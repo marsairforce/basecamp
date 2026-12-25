@@ -131,6 +131,46 @@ Bandscope fleet pattern and was audited against it, but no live
 Janus was available in the build environment. First real login is
 the test; the checklist above is written to make it a formality.
 
+## Classrooms, parents, and invites
+
+Two workflows:
+
+- **Teacher**: Teacher view → Classrooms → New classroom → open it.
+  Add students (pick a waiting Janus student, or invite by Janus
+  username or email), then add each student's parent the same three
+  ways. When the parent logs in, their child is already there.
+- **Parent**: Parent view → add a child by picking a waiting Janus
+  student, or invite by username/email. No teacher needed.
+
+An **invite** is a pending association (role + student/classroom),
+good for 14 days, single-use, revocable by the inviter. It claims
+automatically on the invitee's first Janus login when their
+*verified* email or their username matches, or via the invite link
+(`/?invite=…`) — the link also covers an email mismatch, so treat
+it like a password. Student invites create the student profile (and
+PIN) immediately; PIN login stays fail-closed until the student has
+claimed and holds the Janus `student` role.
+
+**Janus reality today** (checked 2026-12-24): Janus has no
+self-signup yet (Phase 2 design only — `SIGNUP_ENABLED` is a
+reserved flag), no provisioning/grant API, and app API keys are
+user credentials for introspection only; no write API accepts them.
+So Basecamp cannot create the Janus account or grant the role:
+an admin creates the user in Janus and grants `student`/`parent`/
+`teacher` there; the invite claim then applies the association.
+Basecamp also sends no email (no SMTP path) — copy the invite link
+and send it yourself.
+
+**Janus gap / proposed permission**: a scoped grant-role API would
+close the loop — an app API key scoped `grant:own-roles` that may
+grant only its own application's non-admin roles (never
+`site_admin`/`content_admin`), seat-cap respected, fully audited,
+ideally only fulfilling a pending invite the app created. Basecamp's
+claim path already has the plug-in point (`grant_role_via_janus` in
+`src/people.rs`, currently returns `"manual"`). Teacher self-signup
+with site-admin verification likewise waits on Janus Phase 2 signup;
+today a teacher is pre-created and granted in Janus.
+
 ## How it works
 
 - **Skills, not grades.** Each skill node has a slug, subject/strand,

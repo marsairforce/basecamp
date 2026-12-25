@@ -15,6 +15,7 @@ mod auth;
 mod backend;
 mod db;
 mod engine;
+mod people;
 mod seed;
 
 use argon2::{
@@ -28,7 +29,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use engine::Skill;
 use serde::Deserialize;
@@ -36,22 +37,22 @@ use db::Pool;
 use std::collections::HashMap;
 
 #[derive(Clone)]
-struct AppState {
-    pool: Pool,
-    auth: AuthState,
+pub(crate) struct AppState {
+    pub(crate) pool: Pool,
+    pub(crate) auth: AuthState,
     secret: String,
 }
 
-type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
+pub(crate) type ApiResult = Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>;
 
-fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn err(status: StatusCode, msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     (status, Json(serde_json::json!({ "error": msg })))
 }
-fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn db_err(e: sqlx::Error) -> (StatusCode, Json<serde_json::Value>) {
     err(StatusCode::INTERNAL_SERVER_ERROR, &format!("database error: {e}"))
 }
 
-fn hash_pin(pin: &str) -> anyhow::Result<String> {
+pub(crate) fn hash_pin(pin: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut rand::rngs::OsRng);
     Ok(Argon2::default()
         .hash_password(pin.as_bytes(), &salt)
@@ -1585,6 +1586,18 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/content/words", get(content_words).post(content_word_add))
         .route("/api/content/reload", post(content_reload))
         .route("/api/content/export", get(content_export))
+        .route("/api/teacher/classrooms", get(people::list_classrooms).post(people::create_classroom))
+        .route("/api/teacher/classrooms/{id}", get(people::classroom_detail)
+            .put(people::update_classroom).delete(people::delete_classroom))
+        .route("/api/teacher/classrooms/{id}/students", post(people::roster_add))
+        .route("/api/teacher/classrooms/{id}/students/{student_id}", delete(people::roster_remove))
+        .route("/api/people/parents", get(people::known_parents))
+        .route("/api/people/link-parent", post(people::link_parent))
+        .route("/api/people/unlink-parent", post(people::unlink_parent))
+        .route("/api/people/invite", post(people::create_invite))
+        .route("/api/people/invites", get(people::list_invites))
+        .route("/api/people/invites/{id}/revoke", post(people::revoke_invite))
+        .route("/api/invites/claim", post(people::claim_invite))
         .route("/api/admin/profiles", get(admin_profiles))
         .route("/api/admin/profiles/{id}", post(admin_profile_toggle))
         .with_state(state)

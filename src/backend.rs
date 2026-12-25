@@ -107,7 +107,7 @@ const TABLES: &[TableSpec] = &[
         columns: &[
             ("sub", Text), ("username", Text), ("display_name", Text), ("picture", Text),
             ("colour", Text), ("roles_json", Text), ("first_seen_at", Int),
-            ("last_login_at", Int),
+            ("last_login_at", Int), ("email", Text), ("email_verified", Int),
         ],
         order_by: "sub",
         has_identity: false,
@@ -140,6 +140,32 @@ const TABLES: &[TableSpec] = &[
     },
     // Content: seed/overlay working store, copied as-is
     // (source + tombstone flags travel with the rows).
+    TableSpec {
+        name: "classrooms",
+        columns: &[
+            ("id", Int), ("name", Text), ("teacher_sub", Text), ("created_at", Int),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
+        name: "classroom_students",
+        columns: &[("classroom_id", Int), ("student_id", Int)],
+        order_by: "classroom_id, student_id",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "invites",
+        columns: &[
+            ("id", Int), ("token_hash", Text), ("role_intent", Text), ("email", Text),
+            ("username", Text), ("display_name", Text), ("student_id", Int),
+            ("classroom_id", Int), ("inviter_sub", Text), ("status", Text),
+            ("expires_at", Int), ("created_at", Int), ("claimed_sub", Text),
+            ("claimed_at", Int),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
     TableSpec {
         name: "skills",
         columns: &[
@@ -290,7 +316,7 @@ const TABLES: &[TableSpec] = &[
 /// rows in known tables both count. `sessions` and `auth_flows`
 /// are the deliberate exclusions — ephemeral auth state.
 const BASECAMP_TABLES: &[&str] = &[
-    "app_users", "profiles", "parent_links", "teacher_links", "skills", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
+    "app_users", "profiles", "parent_links", "teacher_links", "classrooms", "classroom_students", "invites", "skills", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
 ];
 
 #[derive(Debug, Clone)]
@@ -1853,14 +1879,14 @@ mod tests {
         assert!(!names.contains(&"sessions"));
         assert!(!names.contains(&"auth_flows"));
         for expected in [
-            "app_users", "profiles", "parent_links", "teacher_links",
+            "app_users", "profiles", "parent_links", "teacher_links", "classrooms", "classroom_students", "invites",
             "skills", "words", "attempts", "mastery", "sets_completed",
             "badges", "goals", "recommendations", "rewards", "redemptions",
             "ledger", "module_best", "plan_days", "notifications", "settings",
         ] {
             assert!(names.contains(&expected), "spec missing {expected}");
         }
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 22);
         // FK order: profiles before the link tables that reference
         // it; rewards before redemptions that point at them.
         let pos = |n: &str| names.iter().position(|t| *t == n).unwrap();
@@ -1883,13 +1909,21 @@ mod tests {
     /// the two dialect files and the TableSpec list cannot drift
     /// apart silently when a future migration adds a column.
     fn migration_shape(sql: &str) -> Vec<(String, Vec<String>)> {
-        let mut out = Vec::new();
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
         let mut current: Option<(String, Vec<String>)> = None;
         for line in sql.lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("CREATE TABLE ") {
                 let name = rest.split_whitespace().next().unwrap_or("").to_string();
                 current = Some((name, Vec::new()));
+            } else if let Some(rest) = line.strip_prefix("ALTER TABLE ") {
+                // ALTER TABLE t ADD COLUMN c TYPE ...;
+                let mut parts = rest.split_whitespace();
+                let table = parts.next().unwrap_or("");
+                let col = parts.nth(2).unwrap_or("");
+                if let Some((_, cols)) = out.iter_mut().find(|(n, _)| n == table) {
+                    cols.push(col.to_string());
+                }
             } else if line == ");" {
                 if let Some(done) = current.take() {
                     out.push(done);
@@ -1907,8 +1941,12 @@ mod tests {
 
     #[test]
     fn migrations_and_spec_agree_on_shape() {
-        let sqlite = migration_shape(include_str!("../migrations/sqlite/001_init.sql"));
-        let postgres = migration_shape(include_str!("../migrations/postgres/001_init.sql"));
+        let sqlite = migration_shape(concat!(
+            include_str!("../migrations/sqlite/001_init.sql"),
+            include_str!("../migrations/sqlite/002_classrooms_invites.sql")));
+        let postgres = migration_shape(concat!(
+            include_str!("../migrations/postgres/001_init.sql"),
+            include_str!("../migrations/postgres/002_classrooms_invites.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
