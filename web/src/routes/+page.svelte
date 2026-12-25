@@ -531,7 +531,7 @@
 			</details>
 		</div>
 
-		<div class="panel">
+		<div class="panel login-panel" id="student-login" tabindex="-1">
 			<h2>🧒 Student login</h2>
 			{#if picker.length === 0}
 				<p class="muted">No remembered student profile on this device yet.
@@ -559,7 +559,7 @@
 			{/if}
 		</div>
 
-		<div class="panel">
+		<div class="panel login-panel" id="adult-login" tabindex="-1">
 			<h2>👨‍👩‍👧 Parent / 🍎 Teacher</h2>
 			{#if auth.me?.mode === 'janus'}
 				<p class="muted">Sign in through Janus. Your role there decides
@@ -1213,6 +1213,9 @@
 
 <style>
 	.view-switcher { margin-bottom: 1rem; }
+	/* Header "Log in" menu scrolls here; clear the sticky header. */
+	.login-panel { scroll-margin-top: 4.5rem; }
+	.login-panel:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.player { max-width: 760px; margin: 0 auto; }
 	.prompt { font-size: 1.7rem; font-weight: 650; white-space: pre-wrap; margin: 1.2rem 0; }
 	.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; }

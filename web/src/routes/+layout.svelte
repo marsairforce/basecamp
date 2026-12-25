@@ -6,16 +6,37 @@
 
 	let { children } = $props();
 	let menuOpen = $state(false);
+	let loginOpen = $state(false);
 	let showNotes = $state(false);
 	let notes = $state<any[]>([]);
 
 	onMount(refreshMe);
 
 	function closeMenus(e: MouseEvent) {
-		if (!(e.target as HTMLElement).closest('.user-menu')) menuOpen = false;
+		if (!(e.target as HTMLElement).closest('.user-menu')) {
+			menuOpen = false;
+			loginOpen = false;
+		}
 	}
 	function onKeydown(e: KeyboardEvent) {
-		if (e.key === 'Escape') { menuOpen = false; showNotes = false; }
+		if (e.key === 'Escape') { menuOpen = false; loginOpen = false; showNotes = false; }
+	}
+
+	// Anonymous "Log in" menu: adult login goes straight to Janus in
+	// Janus mode; everything else lands on the matching landing panel
+	// (student PIN picker, standalone demo choices) instead of
+	// duplicating those controls in the header.
+	function gotoPanel(id: string) {
+		loginOpen = false;
+		const el = document.getElementById(id);
+		if (el) {
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			el.focus({ preventScroll: true });
+		} else {
+			// Kiosk player view: panels aren't mounted. Reload home
+			// with the hash; the browser scrolls once they render.
+			window.location.href = `/#${id}`;
+		}
 	}
 
 	async function openNotes() {
@@ -34,6 +55,27 @@
 <header>
 	<a class="brand" href="/">🏕️ Marsairforce's Basecamp</a>
 	<div class="spacer"></div>
+	{#if auth.me && !auth.me.user}
+		{#if auth.me.mode === 'janus'}
+			<!-- Fleet muscle memory: identity lives top-right. Direct
+			     button, no menu to hunt through; student PIN stays on
+			     its landing panel. -->
+			<a class="btn" href="/auth/login">Log in with Janus</a>
+		{:else}
+			<div class="user-menu">
+				<button aria-haspopup="menu" aria-expanded={loginOpen}
+					onclick={() => (loginOpen = !loginOpen)}>Log in ▾</button>
+				{#if loginOpen}
+					<div class="dropdown" role="menu">
+						<button role="menuitem" onclick={() => gotoPanel('adult-login')}>
+							👨‍👩‍👧 Parent / 🍎 Teacher demo</button>
+						<button role="menuitem" onclick={() => gotoPanel('student-login')}>
+							🧒 Student PIN login</button>
+					</div>
+				{/if}
+			</div>
+		{/if}
+	{/if}
 	{#if auth.me?.user}
 		{#if auth.me.has_access}
 		<button class="bell" onclick={openNotes} aria-label="Notifications">
@@ -105,6 +147,7 @@
 		background: var(--panel); border: 1px solid var(--border);
 		border-radius: 10px; padding: 0.7rem; display: grid; gap: 0.5rem;
 	}
+	.dropdown [role='menuitem'] { text-align: left; }
 	.small { font-size: 0.85rem; margin: 0; }
 	.bell { position: relative; }
 	.badge {
