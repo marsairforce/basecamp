@@ -1,7 +1,8 @@
 # Marsairforce's Basecamp
 
 Ontario curriculum practice, kindergarten to grade 12 — a fleet app
-(Rust axum/sqlx + SvelteKit, SQLite first, behind Janus) built around
+(Rust axum/sqlx + SvelteKit, SQLite first with a PostgreSQL
+backend wizard, behind Janus) built around
 one idea: **return to base, cement the foundations, climb again.**
 When a skill keeps failing, Basecamp walks back down the prerequisite
 graph and offers the missing foundation, without ever telling the
@@ -38,27 +39,97 @@ Standalone mode seeds demo accounts so every login is visible:
 
 ## Janus mode
 
-Register the app in Janus, then set `AUTH_MODE=janus` plus
-`JANUS_ISSUER_URL`, `JANUS_CLIENT_SECRET` and `PUBLIC_URL` in `.env`
-(see `.env.template` for the exact URIs). Roles to define in Janus:
-`student`, `parent`, `teacher`, `content_admin`, `site_admin`.
+### Register Basecamp in Janus (once)
 
-- Parent/teacher/content/site sign in through Janus (OIDC + PKCE,
-  EdDSA ID-token verification, back-channel logout).
-- Students sign in with an **app-local PIN** on a local profile keyed
-  by their Janus `sub`. The PIN is never a Janus credential; a PIN
-  session reaches student surfaces only. A parent creates the student
-  profile (linking the Janus `sub` of a user already granted the
-  student role) and sets the PIN.
-- A Janus user with no Basecamp role sees a plain "not granted yet"
-  page, not empty screens.
+Janus → Admin → Applications → New application:
 
-**Unverified against a live Janus** as of the first slice: the OIDC
-client follows the Bandscope fleet pattern, but no live Janus was
-available in the build environment. Known gaps: provisioning a Janus
-user from inside Basecamp (link-by-sub for now), and live
-server-to-server revalidation of the student grant at PIN login
-(local role record + back-channel logout cover the common cases).
+- Display name: `Marsairforce's Basecamp`
+- Client ID (slug, immutable): `basecamp`
+- Client type: **confidential** (Basecamp holds a secret)
+- Owner: yourself. The Janus application *owner* only manages the
+  registration; it grants nothing inside Basecamp. In-app power comes
+  from role grants below, and even the Janus superuser needs a grant.
+- **Untick all five boilerplate roles** (`login`/`read`/`edit`/`admin`/`api`)
+  — Basecamp uses its own five roles and none of the boilerplate.
+  (There is deliberately no `admin` alias; the powerful role is
+  `site_admin`.)
+- Redirect URI (exact): `http://localhost:8083/auth/callback`
+- Post-logout redirect URI (exact, trailing slash): `http://localhost:8083/`
+- Back-channel logout URI: Janus calls this server-to-server, so it is
+  **not** the browser URL. Janus in Docker:
+  `http://host.docker.internal:8083/auth/backchannel-logout`
+  (the Janus container must resolve `host.docker.internal`, and the
+  host firewall must accept its subnet on 8083). Janus as a host
+  process only: `http://localhost:8083/auth/backchannel-logout`.
+- Save and copy the client secret now — shown once. Regenerating it
+  kills the old secret immediately; update `.env` and restart
+  Basecamp in the same sitting. Never commit it.
+
+Then Applications → Basecamp → Roles: add five, identifier / display
+name, seat class `app` (the custom-role default — verify it):
+`student` / Student, `parent` / Parent, `teacher` / Teacher,
+`content_admin` / Content admin, `site_admin` / Site admin.
+Identifiers are exact, underscores included; they ride in the token.
+Seat caps are unlimited unless a superuser sets them; then each
+granted user consumes one app seat, students included.
+
+Then Admin → Access → Basecamp: grant yourself `site_admin` (and
+`parent` if you will use the parent view). Grant changes take effect
+at the user's **next login** — log out and back in after granting.
+A Janus user with no Basecamp role is stopped by Janus with a
+"not granted yet" page; a user granted only unrecognized roles lands
+on Basecamp's no-access page, which links back here and to Janus.
+
+### .env for Janus mode (Docker, Janus published on host port 8085)
+
+    AUTH_MODE=janus
+    JANUS_ISSUER_URL=http://localhost:8085
+    JANUS_INTERNAL_URL=http://host.docker.internal:8085
+    JANUS_CLIENT_ID=basecamp
+    JANUS_CLIENT_SECRET=<secret shown once at registration>
+    PUBLIC_URL=http://localhost:8083
+    COOKIE_SECURE=0
+
+`JANUS_ISSUER_URL` must match Janus's own `ISSUER_URL` exactly — it
+is what browsers see and what the ID token's `iss` must equal.
+`JANUS_INTERNAL_URL` is where the Basecamp api container reaches
+Janus server-to-server (`localhost` inside the container is itself);
+omit it only if the issuer is directly reachable from the container.
+`PUBLIC_URL` is Basecamp's browser-visible base; redirect and
+post-logout URIs are built from it and must match registration
+verbatim. Set `COOKIE_SECURE=1` when `PUBLIC_URL` is https.
+Then `docker compose up --build` and use "Log in with Janus".
+
+### Students and the PIN
+
+Create the Janus user (Admin → Users), grant them `student` in
+Access, and have them sign in to Basecamp once through Janus — that
+first login records them locally. Then, signed in as a parent (or
+teacher), create/link the student profile: Basecamp offers a picker
+of granted-but-unlinked students, with manual `sub` entry as
+fallback; set their PIN there. Creating the profile on the child's
+device remembers it in the signed profile picker, so their first PIN
+login works on that device.
+
+The PIN is **app-local**, hashed on the local profile keyed by the
+Janus `sub`, never a Janus credential. A PIN session reaches student
+surfaces only, whatever roles the profile holds. PIN login fails
+closed in Janus mode: no local record with the `student` role, no
+session — demo/local profiles cannot PIN-login in Janus mode.
+
+Revocation, honestly: back-channel logout (the student's own Janus
+logout, or an admin revoking their Janus session) kills their PIN
+sessions too. But Janus has no client-authenticated grant-status API
+yet, so revoking the `student` grant in Janus does **not** by itself
+stop PIN minting — the kill switches are disabling the profile
+(site admin → Settings → Profiles) or resetting the PIN (parent),
+both of which also delete live PIN sessions. A Janus grant-status
+endpoint is the named future fix.
+
+**Unverified against a live Janus**: the OIDC client follows the
+Bandscope fleet pattern and was audited against it, but no live
+Janus was available in the build environment. First real login is
+the test; the checklist above is written to make it a formality.
 
 ## How it works
 
@@ -96,15 +167,54 @@ only on first boot against an empty database; after that the DB is
 the working store and the content-admin screen's Reload/Export move
 files deliberately.
 
+## Database backend (SQLite / PostgreSQL)
+
+SQLite is the starting point; PostgreSQL is a first-class backend,
+chosen by `DATABASE_URL` (`sqlite://…` or `postgres://…`), with
+`BASECAMP_DB_SCHEMA` naming a dedicated schema inside a shared
+Postgres database (e.g. database `app_dev`, schema `basecamp`;
+blank = `public`, pinned as `search_path` on every connection).
+Migrations live in `migrations/sqlite/` and `migrations/postgres/`
+with identical versions; keep them in lockstep. All SQL is written
+in the portable subset both engines accept (`$n` placeholders,
+BIGINT/DOUBLE PRECISION, unix-second timestamps, `ON CONFLICT`,
+`RETURNING`); first-run-only seeding works the same on both.
+
+**Moving backends:** site admin → Settings → Database backend
+(`#settings/database`). Test connect runs the same schema probe
+Migrate runs (catalog values cast to text for the sqlx Any driver)
+and reports the target's schema state and non-empty warnings
+before anything is written. Migrate reads the whole source first,
+pauses writes (maintenance mode), refuses a non-empty target
+unless you type WIPE, copies every durable table in FK order,
+verifies row counts, and prints the `DATABASE_URL` (plus
+`BASECAMP_DB_SCHEMA`) lines to put in your environment — Basecamp
+never writes `.env` itself. Sessions and auth flows do not
+migrate (everyone logs in again); student PINs do. The old
+database is untouched and remains the fallback. CLI twin, same
+code: `basecamp test-db|migrate-db --to <url> [--schema <name>]
+[--wipe] [--verbose]` (stop the server first).
+
+Prerequisites on the Postgres server: database and user already
+exist; least privilege is an admin pre-creating the schema owned
+by the app user (`CREATE SCHEMA basecamp AUTHORIZATION basecamp;`)
+so the app user needs only CONNECT on the database;
+`pg_hba.conf`/`listen_addresses` must accept the container's
+bridge address, and the host firewall must allow the compose
+bridge subnet `172.23.0.0/24` to port 5432
+(`host.docker.internal` reaches Postgres on the host).
+
 ## Layout
 
-    src/main.rs    routes + handlers
+    src/main.rs    routes + handlers + CLI verbs
     src/auth.rs    Janus OIDC, student PIN, demo logins, access matrix
     src/engine.rs  item generation/grading, coin/mastery/streak rules (+ tests)
     src/seed.rs    seed CSV + user overlay lifecycle
+    src/db.rs      backend selection (DATABASE_URL + BASECAMP_DB_SCHEMA)
+    src/backend.rs Settings database-backend wizard + migration engine
     web/           SvelteKit SPA (static, dark fleet theme, amber accent)
     data/          seed CSVs
-    migrations/    SQLite migrations
+    migrations/    SQLite + PostgreSQL migrations (lockstep)
 
 ## Verify
 

@@ -6,10 +6,38 @@
 
 	let { children } = $props();
 	let menuOpen = $state(false);
+	let loginOpen = $state(false);
 	let showNotes = $state(false);
 	let notes = $state<any[]>([]);
 
 	onMount(refreshMe);
+
+	function closeMenus(e: MouseEvent) {
+		if (!(e.target as HTMLElement).closest('.user-menu')) {
+			menuOpen = false;
+			loginOpen = false;
+		}
+	}
+	function onKeydown(e: KeyboardEvent) {
+		if (e.key === 'Escape') { menuOpen = false; loginOpen = false; showNotes = false; }
+	}
+
+	// Anonymous "Log in" menu: adult login goes straight to Janus in
+	// Janus mode; everything else lands on the matching landing panel
+	// (student PIN picker, standalone demo choices) instead of
+	// duplicating those controls in the header.
+	function gotoPanel(id: string) {
+		loginOpen = false;
+		const el = document.getElementById(id);
+		if (el) {
+			el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+			el.focus({ preventScroll: true });
+		} else {
+			// Kiosk player view: panels aren't mounted. Reload home
+			// with the hash; the browser scrolls once they render.
+			window.location.href = `/#${id}`;
+		}
+	}
 
 	async function openNotes() {
 		showNotes = !showNotes;
@@ -22,26 +50,63 @@
 	}
 </script>
 
+<svelte:window onclick={closeMenus} onkeydown={onKeydown} />
+
 <header>
 	<a class="brand" href="/">🏕️ Marsairforce's Basecamp</a>
 	<div class="spacer"></div>
+	{#if auth.me && !auth.me.user}
+		{#if auth.me.mode === 'janus'}
+			<!-- Fleet muscle memory: identity lives top-right. Direct
+			     button, no menu to hunt through; student PIN stays on
+			     its landing panel. -->
+			<a class="btn" href="/auth/login">Log in with Janus</a>
+		{:else}
+			<div class="user-menu">
+				<button aria-haspopup="menu" aria-expanded={loginOpen}
+					onclick={() => (loginOpen = !loginOpen)}>Log in ▾</button>
+				{#if loginOpen}
+					<div class="dropdown" role="menu">
+						<button role="menuitem" onclick={() => gotoPanel('adult-login')}>
+							👨‍👩‍👧 Parent / 🍎 Teacher demo</button>
+						<button role="menuitem" onclick={() => gotoPanel('student-login')}>
+							🧒 Student PIN login</button>
+					</div>
+				{/if}
+			</div>
+		{/if}
+	{/if}
 	{#if auth.me?.user}
+		{#if auth.me.has_access}
 		<button class="bell" onclick={openNotes} aria-label="Notifications">
 			🔔{#if auth.unread > 0}<span class="badge">{auth.unread}</span>{/if}
 		</button>
+		{/if}
 		<div class="user-menu">
 			<button aria-haspopup="menu" aria-expanded={menuOpen}
 				onclick={() => (menuOpen = !menuOpen)}>
-				{auth.me.user.display_name} ▾
+				{#if auth.me.user.avatar && !auth.me.user.avatar.startsWith('http')}{auth.me.user.avatar} {/if}{auth.me.user.display_name} ▾
 			</button>
 			{#if menuOpen}
 				<div class="dropdown" role="menu">
 					<p class="muted small">
-						{auth.me.roles.join(', ') || 'no roles granted'}
+						{#if auth.me.user.username}@{auth.me.user.username} · {/if}{auth.me.roles.join(', ') || 'no roles granted'}
 						· via {auth.me.user.auth_method}
 					</p>
-					{#if auth.me.issuer_url}
+					{#if auth.me.roles.includes('site_admin') && auth.me.user.auth_method !== 'pin'}
+						<a role="menuitem" href="#settings/database"
+							onclick={() => {
+								menuOpen = false;
+								// Already on that hash: no hashchange fires,
+								// so nudge the page's listener manually.
+								if (location.hash === '#settings/database') {
+									window.dispatchEvent(new HashChangeEvent('hashchange'));
+								}
+							}}>🛠️ Settings</a>
+					{/if}
+					{#if auth.me.issuer_url && auth.me.user.auth_method === 'oidc'}
 						<a role="menuitem" href="{auth.me.issuer_url}/profile">Janus profile</a>
+						<a role="menuitem" href="{auth.me.issuer_url}/sessions">Janus sessions</a>
 					{/if}
 					<button role="menuitem" onclick={logout}>Log out</button>
 				</div>
@@ -82,6 +147,7 @@
 		background: var(--panel); border: 1px solid var(--border);
 		border-radius: 10px; padding: 0.7rem; display: grid; gap: 0.5rem;
 	}
+	.dropdown [role='menuitem'] { text-align: left; }
 	.small { font-size: 0.85rem; margin: 0; }
 	.bell { position: relative; }
 	.badge {

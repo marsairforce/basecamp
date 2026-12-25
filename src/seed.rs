@@ -8,7 +8,7 @@
 //! that the DB is the working store and files move only by deliberate
 //! Reload/Export (content-admin screen).
 
-use sqlx::SqlitePool;
+use crate::db::Pool;
 use std::collections::HashMap;
 
 const SKILLS_SEED: &str = include_str!("../data/skills.csv");
@@ -60,14 +60,14 @@ fn merge(seed: &str, overlay: Option<String>, key: &str) -> Vec<(HashMap<String,
     order.iter().filter_map(|k| map.remove(k)).collect()
 }
 
-pub async fn apply_content(pool: &SqlitePool) -> anyhow::Result<(usize, usize)> {
+pub async fn apply_content(pool: &Pool) -> anyhow::Result<(usize, usize)> {
     let skills = merge(SKILLS_SEED, read_overlay("skills-user.csv"), "slug");
     let words = merge(WORDS_SEED, read_overlay("words-user.csv"), "word");
     for (row, source) in &skills {
         let deleted = row.get("_deleted").map(|v| v == "1").unwrap_or(false);
         sqlx::query(
             "INSERT INTO skills (slug, name, subject, strand, grade, expectation, template, \
-             params_json, prereqs, source, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             params_json, prereqs, source, deleted) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT(slug) DO UPDATE SET name=excluded.name, subject=excluded.subject, \
              strand=excluded.strand, grade=excluded.grade, expectation=excluded.expectation, \
              template=excluded.template, params_json=excluded.params_json, \
@@ -91,7 +91,7 @@ pub async fn apply_content(pool: &SqlitePool) -> anyhow::Result<(usize, usize)> 
         let deleted = row.get("_deleted").map(|v| v == "1").unwrap_or(false);
         sqlx::query(
             "INSERT INTO words (word, level, kind, hint, source, deleted) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT(word) DO UPDATE SET level=excluded.level, kind=excluded.kind, \
              hint=excluded.hint, source=excluded.source, deleted=excluded.deleted",
         )
@@ -107,7 +107,7 @@ pub async fn apply_content(pool: &SqlitePool) -> anyhow::Result<(usize, usize)> 
 }
 
 /// First-run seeding only. Returns true if it seeded.
-pub async fn seed_if_empty(pool: &SqlitePool) -> anyhow::Result<bool> {
+pub async fn seed_if_empty(pool: &Pool) -> anyhow::Result<bool> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM skills")
         .fetch_one(pool).await?;
     if count > 0 {
@@ -120,7 +120,7 @@ pub async fn seed_if_empty(pool: &SqlitePool) -> anyhow::Result<bool> {
 }
 
 /// Export user-layer rows as overlay CSV text (deliberate action).
-pub async fn export_overlay(pool: &SqlitePool) -> anyhow::Result<String> {
+pub async fn export_overlay(pool: &Pool) -> anyhow::Result<String> {
     let rows: Vec<(String, String, String, String, i64, String, String, String, String, i64)> =
         sqlx::query_as(
             "SELECT slug, name, subject, strand, grade, expectation, template, \

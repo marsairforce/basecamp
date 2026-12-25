@@ -12,6 +12,8 @@ export interface Me {
 		roles: string[];
 		profile_id: number | null;
 		auth_method: string;
+		username: string | null;
+		avatar: string | null;
 	} | null;
 }
 
@@ -23,6 +25,7 @@ export async function refreshMe() {
 	} catch {
 		auth.me = null;
 	}
+	// No-access users get no bell and no notifications call.
 	if (auth.me?.user && auth.me.has_access) {
 		try {
 			const n = await api('/api/notifications');

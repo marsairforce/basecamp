@@ -7,6 +7,9 @@ services:
     build: { context: ., target: api }
     environment:
       DATABASE_URL: ${DATABASE_URL:-sqlite:///app/db/basecamp.db?mode=rwc}
+      # Dedicated Postgres schema inside DATABASE_URL's database
+      # (blank = public; ignored for SQLite). See README.
+      BASECAMP_DB_SCHEMA: ${BASECAMP_DB_SCHEMA:-}
       DATA_DIR: /app/data
       # standalone (default: kiosk + seeded demo logins) or janus.
       # JANUS_ISSUER_URL is the public issuer browsers see and must
