@@ -46,6 +46,15 @@ pub const ROLE_CONTENT: &str = "content_admin";
 pub const ROLE_SITE: &str = "site_admin";
 pub const ALL_ROLES: [&str; 5] = [ROLE_STUDENT, ROLE_PARENT, ROLE_TEACHER, ROLE_CONTENT, ROLE_SITE];
 
+/// Placeholder subs for student profiles created before their
+/// Janus account exists/is linked ("create profile, link
+/// later", invite placeholders). PIN login fail-closes for
+/// these in Janus mode until the profile is bound to a real
+/// Janus sub holding the student role.
+pub fn is_placeholder_sub(sub: &str) -> bool {
+    sub.starts_with("local-") || sub.starts_with("invite-") || sub.starts_with("demo-")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AuthMode {
     Standalone,
@@ -372,6 +381,9 @@ pub fn remember_cookie(state: &AuthState, existing: &[i64], profile_id: i64) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Requirement {
     Public,
+    /// Any real (non-PIN) login, even with no Basecamp grant yet:
+    /// invite claim must work before the admin grants the role.
+    Authenticated,
     AnyRole,
     Student,
     Parent,
@@ -397,6 +409,14 @@ pub fn classify(_method: &Method, path: &str) -> Requirement {
     if path.starts_with("/api/teacher/") {
         return Requirement::Teacher;
     }
+    if path == "/api/invites/claim" {
+        return Requirement::Authenticated;
+    }
+    if path.starts_with("/api/people/") {
+        // Teacher/parent people management; handlers scope-check
+        // (parent only own children, teacher only own roster).
+        return Requirement::AnyRole;
+    }
     if path.starts_with("/api/content/") {
         return Requirement::Content;
     }
@@ -415,6 +435,10 @@ pub fn authorize(req: Requirement, user: Option<&CurrentUser>) -> Result<(), Sta
         Requirement::Public => Ok(()),
         _ => {
             let u = user.ok_or(StatusCode::UNAUTHORIZED)?;
+            if req == Requirement::Authenticated {
+                if u.is_pin() { return Err(StatusCode::FORBIDDEN); }
+                return Ok(());
+            }
             if !u.has_access() {
                 return Err(StatusCode::FORBIDDEN);
             }
@@ -430,7 +454,7 @@ pub fn authorize(req: Requirement, user: Option<&CurrentUser>) -> Result<(), Sta
                 Requirement::Teacher => u.has(ROLE_TEACHER) || u.has(ROLE_SITE),
                 Requirement::Content => u.has(ROLE_CONTENT) || u.has(ROLE_SITE),
                 Requirement::Site => u.has(ROLE_SITE),
-                Requirement::Public => true,
+                Requirement::Public | Requirement::Authenticated => true,
             };
             if ok { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
         }
@@ -637,6 +661,10 @@ struct Claims {
     colour: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
 }
 
 fn verify_signed_claims(token: &str, jwks: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
@@ -770,7 +798,7 @@ async fn login(State(state): State<AuthState>) -> Response {
         "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}\
          &code_challenge={}&code_challenge_method=S256",
         disc.authorization_endpoint, pct(&state.config.client_id),
-        pct(&state.config.redirect_uri()), pct("openid profile"),
+        pct(&state.config.redirect_uri()), pct("openid profile email"),
         pct(&flow_state), pct(&nonce), pct(&challenge),
     );
     Redirect::to(&url).into_response()
@@ -861,14 +889,18 @@ async fn callback(State(state): State<AuthState>,
     // failed write (roles/display would silently go stale).
     if let Err(e) = sqlx::query(
         "INSERT INTO app_users (sub, username, display_name, picture, colour, roles_json, \
-         first_seen_at, last_login_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         first_seen_at, last_login_at, email, email_verified) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT(sub) DO UPDATE SET username = excluded.username, \
            display_name = excluded.display_name, picture = excluded.picture, \
            colour = excluded.colour, roles_json = excluded.roles_json, \
-           last_login_at = excluded.last_login_at",
+           last_login_at = excluded.last_login_at, \
+           email = excluded.email, email_verified = excluded.email_verified",
     ).bind(&claims.sub).bind(&username).bind(&display_name).bind(&claims.picture)
     .bind(claims.colour.clone().unwrap_or_else(|| "#f59e0b".into()))
     .bind(serde_json::json!(roles).to_string()).bind(t).bind(t)
+    .bind(claims.email.clone().unwrap_or_default().to_lowercase())
+    .bind(if claims.email_verified == Some(true) { 1i64 } else { 0 })
     .execute(&state.pool).await
     {
         return html_error(&format!("Could not record your login: {e}"));
@@ -908,6 +940,13 @@ async fn callback(State(state): State<AuthState>,
             }
         }
     };
+    // Invite auto-claim: pending invites naming this verified
+    // email or this username bind now (token claim is the other
+    // path, for email mismatch). Best-effort: a claim failure
+    // must not block the login itself.
+    let _ = crate::people::claim_matching_invites(&state.pool, &claims.sub,
+        &username, claims.email.as_deref().unwrap_or(""),
+        claims.email_verified == Some(true)).await;
     let janus_sid = claims.sid.clone().filter(|s| !s.is_empty());
     let (token, csrf) = match mint_session(&state, &claims.sub, profile_id, "oidc",
         &roles, janus_sid.as_deref()).await
