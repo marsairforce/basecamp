@@ -148,3 +148,14 @@ the PIN, or end the student's own Janus session so
 back-channel logout kills the PIN sessions. Provisioning a
 Janus user from inside Basecamp is still link-by-sub/picker
 only.
+
+## 2026-12-25 — Portable CI, pipeline lives in the repo
+
+**Pattern candidate (fleet).** CI/SBOM/CVE/lint logic lives in
+repo-local `scripts/` + `Makefile`; Jenkins/Gogs/GitHub Actions are
+thin interchangeable callers, never the home of the pipeline.
+SBOM is CycloneDX (syft > cargo-cyclonedx/cyclonedx-npm > bundled
+lockfile inventory), generated not committed. CVE scan uses
+whichever portable scanner is installed (osv-scanner/trivy/grype/
+cargo-audit+npm audit) and fails loudly when none is. Renovate
+(self-hostable) over Dependabot (GitHub-locked). See docs/CI.md.

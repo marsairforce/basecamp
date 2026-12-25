@@ -11,3 +11,6 @@ web/build
 
 # User overlay data (Settings export); seed CSVs are tracked, these are not
 data/*-user.csv
+
+# Generated SBOMs (scripts/sbom.sh)
+sbom/
