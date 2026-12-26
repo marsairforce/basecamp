@@ -36,6 +36,7 @@ Standalone mode seeds demo accounts so every login is visible:
 | Student | Demo Student, PIN `1234` |
 | Parent / Teacher | Demo buttons on the landing page |
 | Content admin / Site admin | Demo buttons on the landing page |
+| Board admin / School admin | Demo buttons (scoped to the seeded default board/school) |
 
 ## Janus mode
 
@@ -50,7 +51,7 @@ Janus → Admin → Applications → New application:
   registration; it grants nothing inside Basecamp. In-app power comes
   from role grants below, and even the Janus superuser needs a grant.
 - **Untick all five boilerplate roles** (`login`/`read`/`edit`/`admin`/`api`)
-  — Basecamp uses its own five roles and none of the boilerplate.
+  — Basecamp uses its own seven roles and none of the boilerplate.
   (There is deliberately no `admin` alias; the powerful role is
   `site_admin`.)
 - Redirect URI (exact): `http://localhost:8083/auth/callback`
@@ -65,10 +66,14 @@ Janus → Admin → Applications → New application:
   kills the old secret immediately; update `.env` and restart
   Basecamp in the same sitting. Never commit it.
 
-Then Applications → Basecamp → Roles: add five, identifier / display
+Then Applications → Basecamp → Roles: add seven, identifier / display
 name, seat class `app` (the custom-role default — verify it):
 `student` / Student, `parent` / Parent, `teacher` / Teacher,
-`content_admin` / Content admin, `site_admin` / Site admin.
+`content_admin` / Content admin, `site_admin` / Site admin,
+`board_admin` / Board admin, `school_admin` / School admin.
+(Existing registrations: add the two new admin roles; nothing else
+changes. The grant says the role — local scope rows, assigned by
+site admin in Settings → Schools, say which board/school it covers.)
 Identifiers are exact, underscores included; they ride in the token.
 Seat caps are unlimited unless a superuser sets them; then each
 granted user consumes one app seat, students included.
@@ -155,7 +160,48 @@ Two workflows:
   teacher list filters by year and splits Current classes /
   Previous classes (closed = complete, read-only, reopenable).
 - **Parent**: Parent view → add a child by picking a waiting Janus
-  student, or invite by username/email. No teacher needed.
+  student, or invite by username/email. No teacher needed, and no
+  school either — parent/homeschool children are never forced into
+  a fake institution.
+- **Multi-class**: a student can sit in several classrooms with
+  different teachers. Each teacher assigns their own skills; the
+  student's Recommended shelf, the parent view, and the ledger all
+  show every assignment labelled by teacher / classroom / school.
+- **Assign picker**: teacher and parent assign/recommend pickers
+  filter by subject and level range, defaulting to the student's
+  frontier level ±1 (nominal grade is adult-only, never in student
+  payloads). It is a UI filter, not a rule — "show all levels"
+  keeps foundations backfill one click away.
+
+### School boards, schools, admin roles
+
+Taxonomy: **school board → school → classroom** (school year +
+teacher + school; the board is derived via the school, never
+stored twice). Settings → School boards | Schools (left tabs,
+board → schools breadcrumb): site admin creates boards; board
+admins manage schools/teachers/classrooms inside their board(s)
+only; school admins inside their school(s) only; teachers belong
+to school(s) many-to-many with a primary flag and pick the school
+when creating a classroom. Scope is assigned by site admin in
+Settings → Schools (pick a known user or name a Janus username —
+claimed at first login). A seeded Default School Board / Default
+School adopts pre-taxonomy classrooms so they keep working.
+Ledger rows snapshot school/board names as context; the record
+still belongs to the student across schools and years.
+
+### School holidays and days left
+
+Settings → School holidays: closures by school year — date or
+range, name, kind (stat holiday / PA day / seasonal closure /
+other). Scope: province-wide (seeded Ontario holidays for
+2026-2027 as editable records, verified against Ontario Ministry
+school-year calendars; boards on modified calendars adjust them),
+board-wide (where PA days live — board-specific, deliberately not
+seeded), or a school override. Site/board/school admins edit
+within their scope; teacher/parent/student read. **School days
+left** (weekdays minus closures, counting today if it is a school
+day, with the year's total) shows in student, parent, and teacher
+views.
 
 An **invite** is a pending association (role + student/classroom),
 good for 14 days, single-use, revocable by the inviter. It claims

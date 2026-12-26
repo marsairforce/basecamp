@@ -141,6 +141,50 @@ const TABLES: &[TableSpec] = &[
     // Content: seed/overlay working store, copied as-is
     // (source + tombstone flags travel with the rows).
     TableSpec {
+        name: "school_boards",
+        columns: &[("id", Int), ("name", Text), ("created_at", Int)],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
+        name: "schools",
+        columns: &[
+            ("id", Int), ("board_id", Int), ("name", Text), ("city", Text),
+            ("address", Text), ("created_at", Int),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
+        name: "teacher_schools",
+        columns: &[("teacher_sub", Text), ("school_id", Int), ("is_primary", Int)],
+        order_by: "teacher_sub, school_id",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "board_admin_boards",
+        columns: &[("sub", Text), ("board_id", Int)],
+        order_by: "sub, board_id",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "school_admin_schools",
+        columns: &[("sub", Text), ("school_id", Int)],
+        order_by: "sub, school_id",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "closures",
+        columns: &[
+            ("id", Int), ("school_year_id", Int), ("board_id", Int),
+            ("school_id", Int), ("name", Text), ("kind", Text),
+            ("starts_on", Text), ("ends_on", Text), ("source", Text),
+            ("created_at", Int),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
         name: "school_years",
         columns: &[
             ("id", Int), ("label", Text), ("starts_on", Text),
@@ -155,7 +199,7 @@ const TABLES: &[TableSpec] = &[
             ("id", Int), ("name", Text), ("teacher_sub", Text), ("created_at", Int),
             ("description", Text), ("google_classroom_url", Text),
             ("floor", Text), ("room_number", Text), ("school_year_id", Int),
-            ("status", Text), ("closed_at", Int),
+            ("status", Text), ("closed_at", Int), ("school_id", Int),
         ],
         order_by: "id",
         has_identity: true,
@@ -255,6 +299,7 @@ const TABLES: &[TableSpec] = &[
             ("note", Text), ("done", Int), ("created_at", Int),
             ("source", Text), ("done_at", Int), ("set_id", Int),
             ("classroom_id", Int), ("classroom_name", Text), ("school_year_label", Text),
+            ("school_name", Text), ("board_name", Text),
         ],
         order_by: "id",
         has_identity: true,
@@ -331,7 +376,7 @@ const TABLES: &[TableSpec] = &[
 /// rows in known tables both count. `sessions` and `auth_flows`
 /// are the deliberate exclusions — ephemeral auth state.
 const BASECAMP_TABLES: &[&str] = &[
-    "app_users", "profiles", "parent_links", "teacher_links", "school_years", "classrooms", "classroom_students", "invites", "skills", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
+    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
 ];
 
 #[derive(Debug, Clone)]
@@ -1894,14 +1939,14 @@ mod tests {
         assert!(!names.contains(&"sessions"));
         assert!(!names.contains(&"auth_flows"));
         for expected in [
-            "app_users", "profiles", "parent_links", "teacher_links", "school_years", "classrooms", "classroom_students", "invites",
+            "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites",
             "skills", "words", "attempts", "mastery", "sets_completed",
             "badges", "goals", "recommendations", "rewards", "redemptions",
             "ledger", "module_best", "plan_days", "notifications", "settings",
         ] {
             assert!(names.contains(&expected), "spec missing {expected}");
         }
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 29);
         // FK order: profiles before the link tables that reference
         // it; rewards before redemptions that point at them.
         let pos = |n: &str| names.iter().position(|t| *t == n).unwrap();
@@ -1962,14 +2007,18 @@ mod tests {
             include_str!("../migrations/sqlite/003_classroom_fields.sql"),
             include_str!("../migrations/sqlite/004_ledger.sql"),
             include_str!("../migrations/sqlite/005_school_years.sql"),
-            include_str!("../migrations/sqlite/006_classroom_status.sql")));
+            include_str!("../migrations/sqlite/006_classroom_status.sql"),
+            include_str!("../migrations/sqlite/007_school_boards.sql"),
+            include_str!("../migrations/sqlite/008_closures.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
             include_str!("../migrations/postgres/003_classroom_fields.sql"),
             include_str!("../migrations/postgres/004_ledger.sql"),
             include_str!("../migrations/postgres/005_school_years.sql"),
-            include_str!("../migrations/postgres/006_classroom_status.sql")));
+            include_str!("../migrations/postgres/006_classroom_status.sql"),
+            include_str!("../migrations/postgres/007_school_boards.sql"),
+            include_str!("../migrations/postgres/008_closures.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
