@@ -206,3 +206,20 @@ under Previous classes while Current classes is the default tab.
 Closing/deleting a classroom never touches student history —
 the ledger follows the student, with classroom + school year
 snapshotted on assignment rows as context.
+
+## Taxonomy and scoped admins (2026-12-25)
+
+- Board → school → classroom; board derived via school, never
+  duplicated on the classroom. Student record/ledger stays
+  student-owned across schools/years; taxonomy is context
+  snapshot on ledger rows.
+- Scoped admin roles: Janus grant = role, local side table keyed
+  by sub = scope. No scope rows, no reach. Scope can name a
+  pending username, claimed at first login. Site admin assigns
+  scope; scoped admins cannot widen their own reach.
+- Closures calendar: province-wide seeded records (editable,
+  source-labelled) + board entries (PA days) + school overrides.
+  Days-left is a pure function (weekdays − closure weekdays,
+  overlaps once) with unit tests; counting today if a school day.
+- Assign picker level filter is UI-only with a show-all override;
+  nominal grade is adult-only and never enters student payloads.

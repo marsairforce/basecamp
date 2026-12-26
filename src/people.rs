@@ -29,7 +29,7 @@ use serde::Deserialize;
 pub const INVITE_TTL_SECS: i64 = 14 * 24 * 3600;
 
 fn is_site(u: &CurrentUser) -> bool { u.has(auth::ROLE_SITE) }
-fn is_teacher(u: &CurrentUser) -> bool { u.has(auth::ROLE_TEACHER) || is_site(u) }
+fn is_teacher(u: &CurrentUser) -> bool { u.has(auth::ROLE_TEACHER) || is_site(u) || u.has(auth::ROLE_BOARD) || u.has(auth::ROLE_SCHOOL) }
 fn is_parent(u: &CurrentUser) -> bool { u.has(auth::ROLE_PARENT) || is_site(u) }
 
 async fn linked(pool: &crate::db::Pool, table: &str, col: &str, sub: &str, student_id: i64) -> bool {
@@ -46,6 +46,17 @@ async fn can_manage_student(st: &AppState, u: &CurrentUser, student_id: i64) -> 
     if u.has(auth::ROLE_PARENT)
         && linked(&st.pool, "parent_links", "parent_sub", &u.sub, student_id).await {
         return true;
+    }
+    if is_taxonomy_admin(u) {
+        let schools = school_scope(&st.pool, u).await;
+        if !schools.is_empty() {
+            let rows: Vec<i64> = sqlx::query_scalar(
+                "SELECT c.school_id FROM classroom_students cs \
+                 JOIN classrooms c ON c.id = cs.classroom_id \
+                 WHERE cs.student_id = $1")
+                .bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
+            if rows.iter().any(|id| schools.contains(id)) { return true; }
+        }
     }
     if u.has(auth::ROLE_TEACHER) {
         if linked(&st.pool, "teacher_links", "teacher_sub", &u.sub, student_id).await {
@@ -71,25 +82,35 @@ pub struct ClassroomRow {
     school_year_id: i64,
     school_year_label: String,
     status: String,
+    school_id: i64,
+    school_name: String,
+    board_id: i64,
+    board_name: String,
 }
 
 async fn own_classroom(st: &AppState, u: &CurrentUser, id: i64) -> Option<ClassroomRow> {
-    let row: Option<(String, String, String, String, String, String, i64, String, String)> =
+    let row: Option<(String, String, String, String, String, String, i64, String, String, i64, String, i64, String)> =
         sqlx::query_as(
         "SELECT c.name, c.teacher_sub, c.description, c.google_classroom_url, \
-         c.floor, c.room_number, c.school_year_id, COALESCE(y.label, ''), c.status \
+         c.floor, c.room_number, c.school_year_id, COALESCE(y.label, ''), c.status, \
+         c.school_id, COALESCE(s.name, ''), COALESCE(s.board_id, 0), COALESCE(b.name, '') \
          FROM classrooms c LEFT JOIN school_years y ON y.id = c.school_year_id \
+         LEFT JOIN schools s ON s.id = c.school_id \
+         LEFT JOIN school_boards b ON b.id = s.board_id \
          WHERE c.id = $1")
         .bind(id).fetch_optional(&st.pool).await.ok().flatten();
-    match row {
-        Some((name, teacher_sub, description, google_classroom_url, floor,
-              room_number, school_year_id, school_year_label, status))
-            if is_site(u) || teacher_sub == u.sub =>
-            Some(ClassroomRow { name, teacher_sub, description,
-                google_classroom_url, floor, room_number,
-                school_year_id, school_year_label, status }),
-        _ => None,
-    }
+    let (name, teacher_sub, description, google_classroom_url, floor,
+         room_number, school_year_id, school_year_label, status,
+         school_id, school_name, board_id, board_name) = row?;
+    // Own classroom, site admin, or taxonomy admin whose scope
+    // covers the classroom's school (board via its schools).
+    if is_site(u) || teacher_sub == u.sub
+        || (school_id > 0 && can_admin_school(st, u, school_id).await) {
+        Some(ClassroomRow { name, teacher_sub, description,
+            google_classroom_url, floor, room_number,
+            school_year_id, school_year_label, status,
+            school_id, school_name, board_id, board_name })
+    } else { None }
 }
 
 fn check_open(room: &ClassroomRow) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -110,6 +131,532 @@ fn valid_classroom_url(url: &str) -> bool {
         Some(r) => !r.is_empty() && !r.starts_with('/') && r.contains('.'),
         None => false,
     }
+}
+
+
+// ---------- school boards, schools, scoped admins ----------
+//
+// Taxonomy: school board -> school -> classroom (school year +
+// teacher + school; board derived via the school, never stored
+// on the classroom). Roles board_admin / school_admin are Janus
+// grants; scope side tables keyed by sub say which board/school
+// the grant covers. Site admin assigns scope. A scope row may
+// name a not-yet-seen Janus username as `pending-username:<name>`
+// (invite-style: set it up before first login); the OIDC
+// callback rebinds it to the real sub.
+
+fn is_board_admin(u: &CurrentUser) -> bool { u.has(auth::ROLE_BOARD) }
+fn is_school_admin(u: &CurrentUser) -> bool { u.has(auth::ROLE_SCHOOL) }
+fn is_taxonomy_admin(u: &CurrentUser) -> bool {
+    is_site(u) || is_board_admin(u) || is_school_admin(u)
+}
+
+async fn board_scope(pool: &crate::db::Pool, u: &CurrentUser) -> Vec<i64> {
+    if is_site(u) {
+        return sqlx::query_scalar("SELECT id FROM school_boards")
+            .fetch_all(pool).await.unwrap_or_default();
+    }
+    if !is_board_admin(u) { return Vec::new(); }
+    sqlx::query_scalar("SELECT board_id FROM board_admin_boards WHERE sub = $1")
+        .bind(&u.sub).fetch_all(pool).await.unwrap_or_default()
+}
+
+/// Schools the caller administers: site = all, board admin =
+/// schools in their boards, school admin = their scope rows.
+async fn school_scope(pool: &crate::db::Pool, u: &CurrentUser) -> Vec<i64> {
+    if is_site(u) {
+        return sqlx::query_scalar("SELECT id FROM schools")
+            .fetch_all(pool).await.unwrap_or_default();
+    }
+    let mut out: Vec<i64> = Vec::new();
+    if is_school_admin(u) {
+        out.extend(sqlx::query_scalar::<_, i64>(
+            "SELECT school_id FROM school_admin_schools WHERE sub = $1")
+            .bind(&u.sub).fetch_all(pool).await.unwrap_or_default());
+    }
+    if is_board_admin(u) {
+        out.extend(sqlx::query_scalar::<_, i64>(
+            "SELECT s.id FROM schools s JOIN board_admin_boards b \
+             ON b.board_id = s.board_id WHERE b.sub = $1")
+            .bind(&u.sub).fetch_all(pool).await.unwrap_or_default());
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+async fn can_admin_board(st: &AppState, u: &CurrentUser, board_id: i64) -> bool {
+    is_site(u) || board_scope(&st.pool, u).await.contains(&board_id)
+}
+async fn can_admin_school(st: &AppState, u: &CurrentUser, school_id: i64) -> bool {
+    is_site(u) || school_scope(&st.pool, u).await.contains(&school_id)
+}
+
+async fn teacher_school_ids(pool: &crate::db::Pool, sub: &str) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT school_id FROM teacher_schools WHERE teacher_sub = $1 \
+         ORDER BY is_primary DESC, school_id")
+        .bind(sub).fetch_all(pool).await.unwrap_or_default()
+}
+
+/// Resolve a person reference: explicit sub wins, else username
+/// via app_users, else a pending-username placeholder claimed
+/// at that user's first Janus login.
+async fn resolve_person(pool: &crate::db::Pool, sub: &str, username: &str)
+    -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    let sub = sub.trim();
+    if !sub.is_empty() { return Ok(sub.to_string()); }
+    let username = username.trim();
+    if username.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "pick a known user or give a Janus username"));
+    }
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT sub FROM app_users WHERE lower(username) = lower($1)")
+        .bind(username).fetch_optional(pool).await.ok().flatten();
+    Ok(found.unwrap_or_else(|| format!("pending-username:{}", username.to_lowercase())))
+}
+
+/// Rebind pending-username scope/membership rows to the real
+/// sub at first Janus login. Called from the OIDC callback.
+pub async fn claim_pending_scopes(pool: &crate::db::Pool, sub: &str, username: &str) {
+    if username.trim().is_empty() { return; }
+    let pending = format!("pending-username:{}", username.trim().to_lowercase());
+    for (table, col, key) in [
+        ("teacher_schools", "teacher_sub", "school_id"),
+        ("board_admin_boards", "sub", "board_id"),
+        ("school_admin_schools", "sub", "school_id"),
+    ] {
+        let rows: Vec<i64> = sqlx::query_scalar(&format!(
+            "SELECT {key} FROM {table} WHERE {col} = $1"))
+            .bind(&pending).fetch_all(pool).await.unwrap_or_default();
+        for id in rows {
+            // Move, tolerating an existing row for the real sub.
+            let _ = sqlx::query(&format!(
+                "DELETE FROM {table} WHERE {col} = $1 AND {key} = $2"))
+                .bind(&pending).bind(id).execute(pool).await;
+            let extra = if table == "teacher_schools" { ", is_primary" } else { "" };
+            let extra_val = if table == "teacher_schools" { ", 0" } else { "" };
+            let _ = sqlx::query(&format!(
+                "INSERT INTO {table} ({col}, {key}{extra}) VALUES ($1, $2{extra_val}) \
+                 ON CONFLICT({col}, {key}) DO NOTHING"))
+                .bind(sub).bind(id).execute(pool).await;
+        }
+    }
+}
+
+/// Idempotent default board/school so existing classrooms (R4A)
+/// adopt a home and the standalone demo teacher has a school.
+/// Seeded at startup like the school year, not in migration,
+/// so a wizard target schema stays empty.
+pub async fn ensure_default_taxonomy(pool: &crate::db::Pool, standalone: bool) {
+    let board_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM school_boards ORDER BY id LIMIT 1")
+        .fetch_optional(pool).await.ok().flatten();
+    let board_id = match board_id {
+        Some(id) => id,
+        None => match sqlx::query_scalar::<_, i64>(
+            "INSERT INTO school_boards (name, created_at) VALUES ('Default School Board', $1) \
+             RETURNING id").bind(auth::now()).fetch_one(pool).await {
+            Ok(id) => id,
+            Err(_) => return,
+        },
+    };
+    let school_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM schools ORDER BY id LIMIT 1")
+        .fetch_optional(pool).await.ok().flatten();
+    let school_id = match school_id {
+        Some(id) => id,
+        None => match sqlx::query_scalar::<_, i64>(
+            "INSERT INTO schools (board_id, name, created_at) \
+             VALUES ($1, 'Default School', $2) RETURNING id")
+            .bind(board_id).bind(auth::now()).fetch_one(pool).await {
+            Ok(id) => id,
+            Err(_) => return,
+        },
+    };
+    let _ = sqlx::query(
+        "UPDATE classrooms SET school_id = $1 WHERE school_id = 0")
+        .bind(school_id).execute(pool).await;
+    if standalone {
+        // Demo taxonomy admins + teacher membership, so every
+        // role can be explored without Janus.
+        for (sub, name, kind) in [
+            ("demo-board", "Demo Board Admin", "board_admin"),
+            ("demo-school", "Demo School Admin", "school_admin"),
+        ] {
+            let _ = sqlx::query(
+                "INSERT INTO profiles (janus_sub, display_name, kind, created_at) \
+                 SELECT $1, $2, $3, $4 WHERE NOT EXISTS \
+                 (SELECT 1 FROM profiles WHERE janus_sub = $1)")
+                .bind(sub).bind(name).bind(kind).bind(auth::now())
+                .execute(pool).await;
+        }
+        let _ = sqlx::query(
+            "INSERT INTO board_admin_boards (sub, board_id) VALUES ('demo-board', $1) \
+             ON CONFLICT(sub, board_id) DO NOTHING")
+            .bind(board_id).execute(pool).await;
+        let _ = sqlx::query(
+            "INSERT INTO school_admin_schools (sub, school_id) VALUES ('demo-school', $1) \
+             ON CONFLICT(sub, school_id) DO NOTHING")
+            .bind(school_id).execute(pool).await;
+        let _ = sqlx::query(
+            "INSERT INTO teacher_schools (teacher_sub, school_id, is_primary) \
+             VALUES ('demo-teacher', $1, 1) \
+             ON CONFLICT(teacher_sub, school_id) DO NOTHING")
+            .bind(school_id).execute(pool).await;
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BoardBody { name: String }
+
+pub async fn list_boards(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    let scope = board_scope(&st.pool, &u).await;
+    // School admins / teachers see the boards their schools sit
+    // in (read-only context), never other boards.
+    let mut visible = scope.clone();
+    if !is_site(&u) {
+        let mine = school_scope(&st.pool, &u).await;
+        let mut member = teacher_school_ids(&st.pool, &u.sub).await;
+        member.extend(mine);
+        if !member.is_empty() {
+            let marks = member.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let _ = marks; // portable SQL below avoids IN lists
+            let rows: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT s.board_id FROM schools s \
+                 LEFT JOIN teacher_schools ts ON ts.school_id = s.id AND ts.teacher_sub = $1 \
+                 LEFT JOIN school_admin_schools sa ON sa.school_id = s.id AND sa.sub = $1 \
+                 WHERE ts.teacher_sub IS NOT NULL OR sa.sub IS NOT NULL")
+                .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default();
+            visible.extend(rows);
+        }
+    }
+    visible.sort_unstable();
+    visible.dedup();
+    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        "SELECT b.id, b.name, CAST(COUNT(s.id) AS BIGINT) FROM school_boards b \
+         LEFT JOIN schools s ON s.board_id = b.id \
+         GROUP BY b.id, b.name ORDER BY b.name")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({ "boards": rows.into_iter()
+        .filter(|r| visible.contains(&r.0))
+        .map(|r| serde_json::json!({ "id": r.0, "name": r.1,
+            "school_count": r.2, "can_admin": is_site(&u) || scope.contains(&r.0) }))
+        .collect::<Vec<_>>() })))
+}
+
+pub async fn create_board(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<BoardBody>) -> ApiResult {
+    if !is_site(&u) {
+        return Err(err(StatusCode::FORBIDDEN, "only site admin creates school boards"));
+    }
+    if b.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "board name is required"));
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO school_boards (name, created_at) VALUES ($1, $2) RETURNING id")
+        .bind(b.name.trim()).bind(auth::now())
+        .fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn update_board(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<BoardBody>) -> ApiResult {
+    if !can_admin_board(&st, &u, id).await {
+        return Err(err(StatusCode::NOT_FOUND, "school board not found"));
+    }
+    if b.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "board name is required"));
+    }
+    sqlx::query("UPDATE school_boards SET name = $1 WHERE id = $2")
+        .bind(b.name.trim()).bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_board(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    if !is_site(&u) {
+        return Err(err(StatusCode::FORBIDDEN, "only site admin deletes school boards"));
+    }
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM schools WHERE board_id = $1")
+        .bind(id).fetch_one(&st.pool).await.unwrap_or(0);
+    if used > 0 {
+        return Err(err(StatusCode::CONFLICT,
+            "schools sit in this board — move or delete them first"));
+    }
+    let _ = sqlx::query("DELETE FROM board_admin_boards WHERE board_id = $1")
+        .bind(id).execute(&st.pool).await;
+    sqlx::query("DELETE FROM school_boards WHERE id = $1")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct SchoolBody {
+    board_id: i64,
+    name: String,
+    #[serde(default)] city: String,
+    #[serde(default)] address: String,
+}
+
+pub async fn list_schools(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    let admin = school_scope(&st.pool, &u).await;
+    let member = teacher_school_ids(&st.pool, &u.sub).await;
+    let rows: Vec<(i64, i64, String, String, String, String, i64, i64)> = sqlx::query_as(
+        "SELECT s.id, s.board_id, s.name, s.city, s.address, b.name, \
+         CAST((SELECT COUNT(*) FROM classrooms c WHERE c.school_id = s.id) AS BIGINT), \
+         CAST((SELECT COUNT(*) FROM teacher_schools ts WHERE ts.school_id = s.id) AS BIGINT) \
+         FROM schools s JOIN school_boards b ON b.id = s.board_id ORDER BY b.name, s.name")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({ "schools": rows.into_iter()
+        .filter(|r| is_site(&u) || admin.contains(&r.0) || member.contains(&r.0))
+        .map(|r| serde_json::json!({ "id": r.0, "board_id": r.1, "name": r.2,
+            "city": r.3, "address": r.4, "board_name": r.5,
+            "classroom_count": r.6, "teacher_count": r.7,
+            "can_admin": is_site(&u) || admin.contains(&r.0),
+            "is_member": member.contains(&r.0) }))
+        .collect::<Vec<_>>() })))
+}
+
+fn check_school_body(b: &SchoolBody) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if b.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "school name is required"));
+    }
+    Ok(())
+}
+
+pub async fn create_school(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<SchoolBody>) -> ApiResult {
+    check_school_body(&b)?;
+    if !can_admin_board(&st, &u, b.board_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that school board"));
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO schools (board_id, name, city, address, created_at) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING id")
+        .bind(b.board_id).bind(b.name.trim()).bind(b.city.trim())
+        .bind(b.address.trim()).bind(auth::now())
+        .fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn update_school(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<SchoolBody>) -> ApiResult {
+    check_school_body(&b)?;
+    if !can_admin_school(&st, &u, id).await {
+        return Err(err(StatusCode::NOT_FOUND, "school not found"));
+    }
+    // Moving a school to another board needs rights on both
+    // sides (site, or board admin of source and destination).
+    let current_board: Option<i64> = sqlx::query_scalar(
+        "SELECT board_id FROM schools WHERE id = $1")
+        .bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    if current_board != Some(b.board_id)
+        && !(can_admin_board(&st, &u, current_board.unwrap_or(0)).await
+             && can_admin_board(&st, &u, b.board_id).await) {
+        return Err(err(StatusCode::FORBIDDEN,
+            "moving a school between boards needs admin rights on both boards"));
+    }
+    sqlx::query("UPDATE schools SET board_id = $1, name = $2, city = $3, address = $4 \
+                 WHERE id = $5")
+        .bind(b.board_id).bind(b.name.trim()).bind(b.city.trim())
+        .bind(b.address.trim()).bind(id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_school(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    if !can_admin_school(&st, &u, id).await {
+        return Err(err(StatusCode::NOT_FOUND, "school not found"));
+    }
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM classrooms WHERE school_id = $1")
+        .bind(id).fetch_one(&st.pool).await.unwrap_or(0);
+    if used > 0 {
+        return Err(err(StatusCode::CONFLICT,
+            "classrooms sit in this school — move or delete them first"));
+    }
+    let _ = sqlx::query("DELETE FROM teacher_schools WHERE school_id = $1")
+        .bind(id).execute(&st.pool).await;
+    let _ = sqlx::query("DELETE FROM school_admin_schools WHERE school_id = $1")
+        .bind(id).execute(&st.pool).await;
+    sqlx::query("DELETE FROM schools WHERE id = $1")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Known users (for pickers) + current scope/membership rows
+/// visible to the caller. Site admin sees all scope rows;
+/// board/school admins see rows inside their scope.
+pub async fn taxonomy_people(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    if !is_taxonomy_admin(&u) {
+        return Err(err(StatusCode::FORBIDDEN, "admins only"));
+    }
+    let users: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT sub, username, display_name, roles_json FROM app_users \
+         ORDER BY display_name, username")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let people: Vec<_> = users.into_iter().map(|r| serde_json::json!({
+        "sub": r.0, "username": r.1, "display_name": r.2,
+        "roles": auth::normalize_roles(
+            &serde_json::from_str::<Vec<String>>(&r.3).unwrap_or_default()),
+    })).collect();
+    let boards = board_scope(&st.pool, &u).await;
+    let schools = school_scope(&st.pool, &u).await;
+    let memberships: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT teacher_sub, school_id, is_primary FROM teacher_schools \
+         ORDER BY teacher_sub, school_id")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let board_scopes: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT sub, board_id FROM board_admin_boards ORDER BY sub, board_id")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let school_scopes: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT sub, school_id FROM school_admin_schools ORDER BY sub, school_id")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "people": people,
+        "teacher_schools": memberships.into_iter()
+            .filter(|r| is_site(&u) || schools.contains(&r.1))
+            .map(|r| serde_json::json!({ "teacher_sub": r.0,
+                "school_id": r.1, "is_primary": r.2 == 1 }))
+            .collect::<Vec<_>>(),
+        "board_admins": board_scopes.into_iter()
+            .filter(|r| is_site(&u) || boards.contains(&r.1))
+            .map(|r| serde_json::json!({ "sub": r.0, "board_id": r.1 }))
+            .collect::<Vec<_>>(),
+        "school_admins": school_scopes.into_iter()
+            .filter(|r| is_site(&u) || schools.contains(&r.1))
+            .map(|r| serde_json::json!({ "sub": r.0, "school_id": r.1 }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct TeacherSchoolBody {
+    #[serde(default)] teacher_sub: String,
+    #[serde(default)] username: String,
+    school_id: i64,
+    #[serde(default)] is_primary: bool,
+}
+
+pub async fn add_teacher_school(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<TeacherSchoolBody>) -> ApiResult {
+    if !can_admin_school(&st, &u, b.school_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that school"));
+    }
+    let sub = resolve_person(&st.pool, &b.teacher_sub, &b.username).await?;
+    if b.is_primary {
+        let _ = sqlx::query(
+            "UPDATE teacher_schools SET is_primary = 0 WHERE teacher_sub = $1")
+            .bind(&sub).execute(&st.pool).await;
+    }
+    sqlx::query(
+        "INSERT INTO teacher_schools (teacher_sub, school_id, is_primary) \
+         VALUES ($1, $2, $3) ON CONFLICT(teacher_sub, school_id) \
+         DO UPDATE SET is_primary = excluded.is_primary")
+        .bind(&sub).bind(b.school_id).bind(b.is_primary as i64)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "teacher_sub": sub })))
+}
+
+pub async fn remove_teacher_school(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<TeacherSchoolBody>) -> ApiResult {
+    if !can_admin_school(&st, &u, b.school_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that school"));
+    }
+    sqlx::query("DELETE FROM teacher_schools WHERE teacher_sub = $1 AND school_id = $2")
+        .bind(b.teacher_sub.trim()).bind(b.school_id)
+        .execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct AdminScopeBody {
+    role: String, // board_admin | school_admin
+    #[serde(default)] sub: String,
+    #[serde(default)] username: String,
+    #[serde(default)] board_id: i64,
+    #[serde(default)] school_id: i64,
+}
+
+/// Assign/revoke admin scope. Site admin only: board/school
+/// admins cannot widen their own (or anyone's) reach. The
+/// Janus role grant itself stays a Janus admin step; this row
+/// is the local scope that makes the grant mean something.
+pub async fn set_admin_scope(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<AdminScopeBody>) -> ApiResult {
+    if !is_site(&u) {
+        return Err(err(StatusCode::FORBIDDEN,
+            "only site admin assigns board/school admin scope"));
+    }
+    let sub = resolve_person(&st.pool, &b.sub, &b.username).await?;
+    match b.role.as_str() {
+        "board_admin" if b.board_id > 0 => {
+            sqlx::query("INSERT INTO board_admin_boards (sub, board_id) VALUES ($1, $2) \
+                         ON CONFLICT(sub, board_id) DO NOTHING")
+                .bind(&sub).bind(b.board_id).execute(&st.pool).await.map_err(db_err)?;
+        }
+        "school_admin" if b.school_id > 0 => {
+            sqlx::query("INSERT INTO school_admin_schools (sub, school_id) VALUES ($1, $2) \
+                         ON CONFLICT(sub, school_id) DO NOTHING")
+                .bind(&sub).bind(b.school_id).execute(&st.pool).await.map_err(db_err)?;
+        }
+        _ => return Err(err(StatusCode::BAD_REQUEST,
+            "role must be board_admin with board_id, or school_admin with school_id")),
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "sub": sub })))
+}
+
+pub async fn remove_admin_scope(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<AdminScopeBody>) -> ApiResult {
+    if !is_site(&u) {
+        return Err(err(StatusCode::FORBIDDEN,
+            "only site admin assigns board/school admin scope"));
+    }
+    match b.role.as_str() {
+        "board_admin" => {
+            sqlx::query("DELETE FROM board_admin_boards WHERE sub = $1 AND board_id = $2")
+                .bind(b.sub.trim()).bind(b.board_id)
+                .execute(&st.pool).await.map_err(db_err)?;
+        }
+        "school_admin" => {
+            sqlx::query("DELETE FROM school_admin_schools WHERE sub = $1 AND school_id = $2")
+                .bind(b.sub.trim()).bind(b.school_id)
+                .execute(&st.pool).await.map_err(db_err)?;
+        }
+        _ => return Err(err(StatusCode::BAD_REQUEST, "unknown admin role")),
+    }
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Teacher's own schools (profile + classroom school picker).
+pub async fn my_schools(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    let admin = school_scope(&st.pool, &u).await;
+    let member = teacher_school_ids(&st.pool, &u.sub).await;
+    let rows: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT s.id, s.name, b.name, \
+         CAST(COALESCE(ts.is_primary, 0) AS BIGINT) FROM schools s \
+         JOIN school_boards b ON b.id = s.board_id \
+         LEFT JOIN teacher_schools ts ON ts.school_id = s.id AND ts.teacher_sub = $1 \
+         ORDER BY ts.is_primary DESC, s.name")
+        .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({ "schools": rows.into_iter()
+        .filter(|r| is_site(&u) || admin.contains(&r.0) || member.contains(&r.0))
+        .map(|r| serde_json::json!({ "id": r.0, "name": r.1, "board_name": r.2,
+            "is_primary": r.3 == 1, "can_admin": is_site(&u) || admin.contains(&r.0) }))
+        .collect::<Vec<_>>() })))
 }
 
 
@@ -157,7 +704,8 @@ fn check_year_body(b: &SchoolYearBody) -> Result<(), (StatusCode, Json<serde_jso
 }
 
 pub async fn create_school_year(State(st): State<AppState>,
-    Json(b): Json<SchoolYearBody>) -> ApiResult {
+    Extension(u): Extension<CurrentUser>, Json(b): Json<SchoolYearBody>) -> ApiResult {
+    if !is_site(&u) { return Err(err(StatusCode::FORBIDDEN, "only site admin sets up school years")); }
     check_year_body(&b)?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO school_years (label, starts_on, ends_on, created_at) \
@@ -167,8 +715,10 @@ pub async fn create_school_year(State(st): State<AppState>,
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
 
-pub async fn update_school_year(State(st): State<AppState>, Path(id): Path<i64>,
+pub async fn update_school_year(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
     Json(b): Json<SchoolYearBody>) -> ApiResult {
+    if !is_site(&u) { return Err(err(StatusCode::FORBIDDEN, "only site admin sets up school years")); }
     check_year_body(&b)?;
     let done = sqlx::query(
         "UPDATE school_years SET label = $1, starts_on = $2, ends_on = $3 WHERE id = $4")
@@ -180,7 +730,9 @@ pub async fn update_school_year(State(st): State<AppState>, Path(id): Path<i64>,
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-pub async fn delete_school_year(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult {
+pub async fn delete_school_year(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    if !is_site(&u) { return Err(err(StatusCode::FORBIDDEN, "only site admin sets up school years")); }
     let used: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM classrooms WHERE school_year_id = $1")
         .bind(id).fetch_one(&st.pool).await.unwrap_or(0);
@@ -197,34 +749,36 @@ pub async fn delete_school_year(State(st): State<AppState>, Path(id): Path<i64>)
 
 pub async fn list_classrooms(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
-    type Row = (i64, String, i64, String, String, String, String, i64, String, String);
-    let rows: Vec<Row> = if is_site(&u) {
-        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
-            c.google_classroom_url, c.floor, c.room_number, c.school_year_id, \
-            COALESCE(y.label, ''), c.status FROM classrooms c \
-            LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
-            LEFT JOIN school_years y ON y.id = c.school_year_id \
-            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, \
-            c.room_number, c.school_year_id, y.label, c.status \
-            ORDER BY y.label DESC, c.name")
-            .fetch_all(&st.pool).await.unwrap_or_default()
-    } else {
-        sqlx::query_as("SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
-            c.google_classroom_url, c.floor, c.room_number, c.school_year_id, \
-            COALESCE(y.label, ''), c.status FROM classrooms c \
-            LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
-            LEFT JOIN school_years y ON y.id = c.school_year_id \
-            WHERE c.teacher_sub = $1 \
-            GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, \
-            c.room_number, c.school_year_id, y.label, c.status \
-            ORDER BY y.label DESC, c.name")
-            .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
-    };
-    Ok(Json(serde_json::json!({ "classrooms": rows.iter().map(|r| serde_json::json!({
-        "id": r.0, "name": r.1, "student_count": r.2, "description": r.3,
-        "google_classroom_url": r.4, "floor": r.5, "room_number": r.6,
-        "school_year_id": r.7, "school_year_label": r.8, "status": r.9
-    })).collect::<Vec<_>>() })))
+    // Visible: own classrooms, plus classrooms in schools the
+    // caller administers (board admin via their boards' schools,
+    // school admin via scope rows), site admin all.
+    let admin_schools = school_scope(&st.pool, &u).await;
+    type Row = (i64, String, i64, String, String, String, String, i64, String, String,
+                i64, String, i64, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT c.id, c.name, COUNT(cs.student_id), c.description, \
+         c.google_classroom_url, c.floor, c.room_number, c.school_year_id, \
+         COALESCE(y.label, ''), c.status, c.school_id, COALESCE(s.name, ''), \
+         COALESCE(s.board_id, 0), COALESCE(b.name, ''), c.teacher_sub \
+         FROM classrooms c \
+         LEFT JOIN classroom_students cs ON cs.classroom_id = c.id \
+         LEFT JOIN school_years y ON y.id = c.school_year_id \
+         LEFT JOIN schools s ON s.id = c.school_id \
+         LEFT JOIN school_boards b ON b.id = s.board_id \
+         GROUP BY c.id, c.name, c.description, c.google_classroom_url, c.floor, \
+         c.room_number, c.school_year_id, y.label, c.status, c.school_id, \
+         s.name, s.board_id, b.name, c.teacher_sub \
+         ORDER BY y.label DESC, b.name, s.name, c.name")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({ "classrooms": rows.into_iter()
+        .filter(|r| is_site(&u) || r.14 == u.sub || admin_schools.contains(&r.10))
+        .map(|r| serde_json::json!({
+            "id": r.0, "name": r.1, "student_count": r.2, "description": r.3,
+            "google_classroom_url": r.4, "floor": r.5, "room_number": r.6,
+            "school_year_id": r.7, "school_year_label": r.8, "status": r.9,
+            "school_id": r.10, "school_name": r.11, "board_id": r.12,
+            "board_name": r.13, "teacher_sub": r.14,
+        })).collect::<Vec<_>>() })))
 }
 
 #[derive(Deserialize)]
@@ -235,6 +789,39 @@ pub struct ClassroomBody {
     #[serde(default)] floor: String,
     #[serde(default)] room_number: String,
     #[serde(default)] school_year_id: i64,
+    #[serde(default)] school_id: i64,
+    /// Taxonomy admins creating a classroom for a teacher in
+    /// their school; empty = the caller is the teacher.
+    #[serde(default)] teacher_sub: String,
+}
+
+/// Resolve + authorize the classroom's school: explicit picker
+/// wins; otherwise the teacher's primary school; otherwise the
+/// seeded default. A teacher may only pick a school they belong
+/// to (site/taxonomy admins: schools in their scope).
+async fn resolve_classroom_school(st: &AppState, u: &CurrentUser,
+    b: &ClassroomBody, teacher_sub: &str) -> Result<i64, (StatusCode, Json<serde_json::Value>)> {
+    if b.school_id > 0 {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM schools WHERE id = $1")
+            .bind(b.school_id).fetch_one(&st.pool).await.unwrap_or(0);
+        if exists == 0 {
+            return Err(err(StatusCode::BAD_REQUEST, "pick a school for this classroom"));
+        }
+        let member = teacher_school_ids(&st.pool, teacher_sub).await.contains(&b.school_id);
+        if is_site(u) || can_admin_school(st, u, b.school_id).await || member {
+            return Ok(b.school_id);
+        }
+        return Err(err(StatusCode::FORBIDDEN,
+            "that school is not one of yours — ask an admin to add you to it"));
+    }
+    let mine = teacher_school_ids(&st.pool, teacher_sub).await;
+    if let Some(first) = mine.first() { return Ok(*first); }
+    let fallback: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM schools ORDER BY id LIMIT 1")
+        .fetch_optional(&st.pool).await.ok().flatten();
+    fallback.ok_or_else(|| err(StatusCode::BAD_REQUEST,
+        "no school exists yet — a site admin sets up boards and schools first"))
 }
 
 async fn check_classroom_body(st: &AppState, b: &ClassroomBody)
@@ -260,13 +847,29 @@ async fn check_classroom_body(st: &AppState, b: &ClassroomBody)
 pub async fn create_classroom(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<ClassroomBody>) -> ApiResult {
     check_classroom_body(&st, &b).await?;
+    // Teacher creates their own; taxonomy admin may create for
+    // a teacher in a school they administer.
+    let teacher_sub = if b.teacher_sub.trim().is_empty() || b.teacher_sub.trim() == u.sub {
+        u.sub.clone()
+    } else if is_taxonomy_admin(&u) {
+        b.teacher_sub.trim().to_string()
+    } else {
+        return Err(err(StatusCode::FORBIDDEN,
+            "only an admin creates a classroom for another teacher"));
+    };
+    let school_id = resolve_classroom_school(&st, &u, &b, &teacher_sub).await?;
+    if teacher_sub != u.sub && !can_admin_school(&st, &u, school_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that school"));
+    }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO classrooms (name, teacher_sub, created_at, description, \
-         google_classroom_url, floor, room_number, school_year_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id")
-        .bind(b.name.trim()).bind(&u.sub).bind(auth::now())
+         google_classroom_url, floor, room_number, school_year_id, school_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id")
+        .bind(b.name.trim()).bind(&teacher_sub).bind(auth::now())
         .bind(b.description.trim()).bind(b.google_classroom_url.trim())
         .bind(b.floor.trim()).bind(b.room_number.trim()).bind(b.school_year_id)
+        .bind(school_id)
         .fetch_one(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -279,12 +882,15 @@ pub async fn update_classroom(State(st): State<AppState>,
     };
     check_open(&room)?;
     check_classroom_body(&st, &b).await?;
+    let school_id = if b.school_id > 0 {
+        resolve_classroom_school(&st, &u, &b, &room.teacher_sub).await?
+    } else { room.school_id };
     sqlx::query("UPDATE classrooms SET name = $1, description = $2, \
                  google_classroom_url = $3, floor = $4, room_number = $5, \
-                 school_year_id = $6 WHERE id = $7")
+                 school_year_id = $6, school_id = $7 WHERE id = $8")
         .bind(b.name.trim()).bind(b.description.trim())
         .bind(b.google_classroom_url.trim()).bind(b.floor.trim())
-        .bind(b.room_number.trim()).bind(b.school_year_id).bind(id)
+        .bind(b.room_number.trim()).bind(b.school_year_id).bind(school_id).bind(id)
         .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -363,6 +969,9 @@ pub async fn classroom_detail(State(st): State<AppState>,
         "floor": room.floor, "room_number": room.room_number,
         "school_year_id": room.school_year_id,
         "school_year_label": room.school_year_label, "status": room.status,
+        "school_id": room.school_id, "school_name": room.school_name,
+        "board_id": room.board_id, "board_name": room.board_name,
+        "teacher_sub": room.teacher_sub,
         "students": students })))
 }
 
@@ -379,7 +988,7 @@ pub async fn roster_add(State(st): State<AppState>,
     // Teacher adds only students already on their roster (or any,
     // for site admin): no fishing other families' children into
     // a classroom by guessing ids.
-    if !is_site(&u)
+    if !is_site(&u) && !is_taxonomy_admin(&u)
         && !linked(&st.pool, "teacher_links", "teacher_sub", &u.sub, b.student_id).await {
         return Err(err(StatusCode::FORBIDDEN,
             "that student is not on your roster yet — create or invite them first"));
@@ -851,6 +1460,313 @@ pub async fn claim_matching_invites(pool: &crate::db::Pool, sub: &str,
     Ok(claimed)
 }
 
+
+// ---------- school holidays / closures + days left ----------
+//
+// Junkpile origin: Travis's CLI "school days left". Closures
+// are academic-calendar entries by school year. Scope: board 0
+// + school 0 = province-wide (seeded Ontario holidays, editable
+// records, source='seeded-ontario'); board set = board-wide
+// (PA days); school set = school override/addition. Site admin
+// edits any scope, board admin their board (+school entries in
+// it), school admin their school. Teacher/parent/student read.
+//
+// Days left: school days remaining in the current school year
+// counting today if it is a school day, through year end —
+// weekdays minus closure weekdays, overlaps counted once.
+// Total = same over the whole year. Weekday from day_number:
+// epoch day 0 (1970-01-01) was a Thursday.
+
+fn is_weekday(day: i64) -> bool {
+    // 0=Thu 1=Fri 2=Sat 3=Sun 4=Mon 5=Tue 6=Wed (mod 7)
+    matches!(day.rem_euclid(7), 0 | 1 | 4 | 5 | 6)
+}
+
+/// Count school days in [from, to] inclusive (day numbers):
+/// weekdays not covered by any closure range. Pure + tested.
+fn count_school_days(from: i64, to: i64, closures: &[(i64, i64)]) -> i64 {
+    if to < from { return 0; }
+    let mut n = 0;
+    let mut d = from;
+    while d <= to {
+        if is_weekday(d) && !closures.iter().any(|(a, b)| d >= *a && d <= *b) {
+            n += 1;
+        }
+        d += 1;
+    }
+    n
+}
+
+fn valid_closure(b: &ClosureBody) -> bool {
+    !b.name.trim().is_empty()
+        && ["stat", "pa", "seasonal", "other"].contains(&b.kind.as_str())
+        && b.starts_on.len() == 10 && b.ends_on.len() == 10
+        && auth::day_number(&b.starts_on) > 0
+        && auth::day_number(&b.ends_on) >= auth::day_number(&b.starts_on)
+}
+
+#[derive(Deserialize)]
+pub struct ClosureBody {
+    school_year_id: i64,
+    #[serde(default)] board_id: i64,
+    #[serde(default)] school_id: i64,
+    name: String,
+    #[serde(default = "default_closure_kind")] kind: String,
+    starts_on: String,
+    ends_on: String,
+}
+fn default_closure_kind() -> String { "other".into() }
+
+/// May the caller edit a closure at this scope?
+async fn can_edit_closure(st: &AppState, u: &CurrentUser,
+    board_id: i64, school_id: i64) -> bool {
+    if is_site(u) { return true; }
+    if school_id > 0 {
+        // School admin own school; board admin via school_scope.
+        return can_admin_school(st, u, school_id).await;
+    }
+    if board_id > 0 {
+        return can_admin_board(st, u, board_id).await;
+    }
+    false // province-wide entries are site admin's
+}
+
+/// Closures visible to a reader: province-wide always; board /
+/// school entries for boards/schools the reader belongs to or
+/// administers. Site admin sees all. Students (PIN) see
+/// province-wide plus their classroom's school/board.
+async fn visible_closures(st: &AppState, u: &CurrentUser, year_id: i64)
+    -> Vec<(i64, i64, i64, String, String, String, String, String)> {
+    let rows: Vec<(i64, i64, i64, String, String, String, String, String)> =
+        sqlx::query_as(
+            "SELECT id, board_id, school_id, name, kind, starts_on, ends_on, source \
+             FROM closures WHERE school_year_id = $1 ORDER BY starts_on, name")
+            .bind(year_id).fetch_all(&st.pool).await.unwrap_or_default();
+    if is_site(u) { return rows; }
+    let mut boards = board_scope(&st.pool, u).await;
+    let mut schools = school_scope(&st.pool, u).await;
+    schools.extend(teacher_school_ids(&st.pool, &u.sub).await);
+    // Student/parent: schools of classrooms the student(s) sit in.
+    let student_ids: Vec<i64> = if let Some(pid) = u.profile_id {
+        vec![pid]
+    } else {
+        sqlx::query_scalar(
+            "SELECT student_id FROM parent_links WHERE parent_sub = $1")
+            .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
+    };
+    for sid in student_ids {
+        let cs: Vec<i64> = sqlx::query_scalar(
+            "SELECT c.school_id FROM classroom_students cs \
+             JOIN classrooms c ON c.id = cs.classroom_id WHERE cs.student_id = $1")
+            .bind(sid).fetch_all(&st.pool).await.unwrap_or_default();
+        schools.extend(cs);
+    }
+    schools.sort_unstable(); schools.dedup();
+    if !schools.is_empty() {
+        let all: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id, board_id FROM schools")
+            .fetch_all(&st.pool).await.unwrap_or_default();
+        boards.extend(all.iter().filter(|(id, _)| schools.contains(id)).map(|(_, b)| *b));
+    }
+    boards.sort_unstable(); boards.dedup();
+    rows.into_iter().filter(|r| {
+        (r.1 == 0 && r.2 == 0) || schools.contains(&r.2)
+            || (r.2 == 0 && boards.contains(&r.1))
+    }).collect()
+}
+
+fn closure_json(r: &(i64, i64, i64, String, String, String, String, String),
+    can_edit: bool) -> serde_json::Value {
+    serde_json::json!({ "id": r.0, "board_id": r.1, "school_id": r.2,
+        "name": r.3, "kind": r.4, "starts_on": r.5, "ends_on": r.6,
+        "source": r.7, "seeded": r.7 == "seeded-ontario",
+        "can_edit": can_edit })
+}
+
+/// Current school year = the year containing today, else the
+/// latest year. Days-left payload shared by all read views.
+pub async fn calendar_payload(st: &AppState, u: &CurrentUser) -> serde_json::Value {
+    let today = auth::today();
+    let years: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, label, starts_on, ends_on FROM school_years ORDER BY label")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let current = years.iter()
+        .find(|y| y.2.as_str() <= today.as_str() && today.as_str() <= y.3.as_str())
+        .or_else(|| years.last());
+    let Some((year_id, label, starts, ends)) = current.cloned() else {
+        return serde_json::json!({ "school_years": [], "closures": [],
+            "days_left": null, "total_school_days": null });
+    };
+    let rows = visible_closures(st, u, year_id).await;
+    let ranges: Vec<(i64, i64)> = rows.iter()
+        .map(|r| (auth::day_number(&r.5), auth::day_number(&r.6))).collect();
+    let (y0, y1, t) = (auth::day_number(&starts), auth::day_number(&ends),
+                        auth::day_number(&today));
+    let mut closures = Vec::new();
+    for r in &rows {
+        closures.push(closure_json(r, can_edit_closure(st, u, r.1, r.2).await));
+    }
+    serde_json::json!({
+        "school_years": years.iter().map(|y| serde_json::json!({
+            "id": y.0, "label": y.1, "starts_on": y.2, "ends_on": y.3 }))
+            .collect::<Vec<_>>(),
+        "current_year": { "id": year_id, "label": label,
+            "starts_on": starts, "ends_on": ends },
+        "today": today,
+        "days_left": count_school_days(t.max(y0), y1, &ranges),
+        "total_school_days": count_school_days(y0, y1, &ranges),
+        "closures": closures,
+    })
+}
+
+pub async fn get_calendar(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>) -> ApiResult {
+    Ok(Json(calendar_payload(&st, &u).await))
+}
+
+/// Closures for a specific year (admin screen picker).
+pub async fn list_closures(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>)
+    -> ApiResult {
+    let year_id: i64 = q.get("school_year_id")
+        .and_then(|v| v.parse().ok()).unwrap_or(0);
+    let rows = visible_closures(&st, &u, year_id).await;
+    let mut out = Vec::new();
+    for r in &rows {
+        out.push(closure_json(r, can_edit_closure(&st, &u, r.1, r.2).await));
+    }
+    Ok(Json(serde_json::json!({ "closures": out })))
+}
+
+async fn check_closure_scope(st: &AppState, u: &CurrentUser, b: &ClosureBody)
+    -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if !valid_closure(b) {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "closure needs a name, a kind (stat/pa/seasonal/other), and a start/end date range"));
+    }
+    let year_ok: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM school_years WHERE id = $1")
+        .bind(b.school_year_id).fetch_one(&st.pool).await.unwrap_or(0);
+    if year_ok == 0 {
+        return Err(err(StatusCode::BAD_REQUEST, "pick a school year"));
+    }
+    if b.school_id > 0 {
+        // School entry: board derives from the school.
+        let board_of: Option<i64> = sqlx::query_scalar(
+            "SELECT board_id FROM schools WHERE id = $1")
+            .bind(b.school_id).fetch_optional(&st.pool).await.ok().flatten();
+        if board_of.is_none() {
+            return Err(err(StatusCode::BAD_REQUEST, "pick a school"));
+        }
+    }
+    if !can_edit_closure(st, u, b.board_id, b.school_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that board/school scope"));
+    }
+    Ok(())
+}
+
+pub async fn create_closure(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Json(b): Json<ClosureBody>) -> ApiResult {
+    check_closure_scope(&st, &u, &b).await?;
+    let board_id = if b.school_id > 0 {
+        sqlx::query_scalar::<_, i64>("SELECT board_id FROM schools WHERE id = $1")
+            .bind(b.school_id).fetch_one(&st.pool).await.unwrap_or(b.board_id)
+    } else { b.board_id };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO closures (school_year_id, board_id, school_id, name, kind, \
+         starts_on, ends_on, source, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8) RETURNING id")
+        .bind(b.school_year_id).bind(board_id).bind(b.school_id)
+        .bind(b.name.trim()).bind(&b.kind).bind(&b.starts_on).bind(&b.ends_on)
+        .bind(auth::now()).fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+pub async fn update_closure(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
+    Json(b): Json<ClosureBody>) -> ApiResult {
+    let existing: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT board_id, school_id FROM closures WHERE id = $1")
+        .bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    let Some((old_board, old_school)) = existing else {
+        return Err(err(StatusCode::NOT_FOUND, "closure not found"));
+    };
+    if !can_edit_closure(&st, &u, old_board, old_school).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that board/school scope"));
+    }
+    check_closure_scope(&st, &u, &b).await?;
+    let board_id = if b.school_id > 0 {
+        sqlx::query_scalar::<_, i64>("SELECT board_id FROM schools WHERE id = $1")
+            .bind(b.school_id).fetch_one(&st.pool).await.unwrap_or(b.board_id)
+    } else { b.board_id };
+    sqlx::query("UPDATE closures SET school_year_id = $1, board_id = $2, \
+                 school_id = $3, name = $4, kind = $5, starts_on = $6, \
+                 ends_on = $7 WHERE id = $8")
+        .bind(b.school_year_id).bind(board_id).bind(b.school_id)
+        .bind(b.name.trim()).bind(&b.kind).bind(&b.starts_on).bind(&b.ends_on)
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn delete_closure(State(st): State<AppState>,
+    Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
+    let existing: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT board_id, school_id FROM closures WHERE id = $1")
+        .bind(id).fetch_optional(&st.pool).await.ok().flatten();
+    let Some((board_id, school_id)) = existing else {
+        return Err(err(StatusCode::NOT_FOUND, "closure not found"));
+    };
+    if !can_edit_closure(&st, &u, board_id, school_id).await {
+        return Err(err(StatusCode::FORBIDDEN,
+            "you do not administer that board/school scope"));
+    }
+    sqlx::query("DELETE FROM closures WHERE id = $1")
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Seed Ontario provincial holidays for 2026-2027 once, as
+/// editable province-wide records. Dates verified 2026-12-25
+/// against Ontario Ministry school-year calendars
+/// (ontario.ca/page/school-year-calendars): Labour Day Sep 7,
+/// Thanksgiving Oct 12, Christmas break Dec 21–Jan 1, Family
+/// Day Feb 15, March break Mar 15–19, Good Friday Mar 26,
+/// Easter Monday Mar 29, Victoria Day May 24. PA days are
+/// board-specific and deliberately NOT seeded. Boards may run
+/// modified calendars — records stay adjustable, and seeding
+/// never overwrites admin edits (only fills an empty year).
+pub async fn ensure_ontario_closures(pool: &crate::db::Pool) {
+    let year_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM school_years WHERE label = '2026-2027'")
+        .fetch_optional(pool).await.ok().flatten();
+    let Some(year_id) = year_id else { return };
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM closures WHERE school_year_id = $1 AND source = 'seeded-ontario'")
+        .bind(year_id).fetch_one(pool).await.unwrap_or(0);
+    if existing > 0 { return; }
+    for (name, kind, starts, ends) in [
+        ("Labour Day", "stat", "2026-09-07", "2026-09-07"),
+        ("Thanksgiving", "stat", "2026-10-12", "2026-10-12"),
+        ("Christmas break", "seasonal", "2026-12-21", "2027-01-01"),
+        ("Family Day", "stat", "2027-02-15", "2027-02-15"),
+        ("March break", "seasonal", "2027-03-15", "2027-03-19"),
+        ("Good Friday", "stat", "2027-03-26", "2027-03-26"),
+        ("Easter Monday", "stat", "2027-03-29", "2027-03-29"),
+        ("Victoria Day", "stat", "2027-05-24", "2027-05-24"),
+    ] {
+        let _ = sqlx::query(
+            "INSERT INTO closures (school_year_id, board_id, school_id, name, kind, \
+             starts_on, ends_on, source, created_at) \
+             VALUES ($1, 0, 0, $2, $3, $4, $5, 'seeded-ontario', $6)")
+            .bind(year_id).bind(name).bind(kind).bind(starts).bind(ends)
+            .bind(auth::now()).execute(pool).await;
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,4 +1891,69 @@ mod tests {
         assert!(!valid_school_year("2026-2027", "Sep 2026", "2027-06-30"));
     }
 
+
+    #[test]
+    fn school_days_left_counts_weekdays_minus_closures() {
+        // 2026-09-01 (Tue) .. 2026-09-30: 22 weekdays.
+        let (a, b) = (auth::day_number("2026-09-01"), auth::day_number("2026-09-30"));
+        assert_eq!(count_school_days(a, b, &[]), 22);
+        // Labour Day Mon 2026-09-07 closure removes one.
+        let labour = auth::day_number("2026-09-07");
+        assert_eq!(count_school_days(a, b, &[(labour, labour)]), 21);
+        // Overlapping closures count once; weekend closures free.
+        let sat = auth::day_number("2026-09-05");
+        assert_eq!(count_school_days(a, b, &[(labour, labour), (labour, labour), (sat, sat)]), 21);
+        // Range closure across a weekend: Fri Dec 18? use
+        // Christmas break Mon 2026-12-21..Fri 2027-01-01 = 10 weekdays.
+        let (c, d) = (auth::day_number("2026-12-21"), auth::day_number("2027-01-01"));
+        assert_eq!(count_school_days(c, d, &[]), 10);
+        assert_eq!(count_school_days(c, d, &[(c, d)]), 0);
+        // Days left from inside the break: next school day Jan 4.
+        assert_eq!(count_school_days(auth::day_number("2026-12-25"),
+            auth::day_number("2027-01-08"), &[(c, d)]), 5);
+        assert_eq!(count_school_days(b, a, &[]), 0);
+    }
+
+    fn user(sub: &str, roles: &[&str]) -> CurrentUser {
+        CurrentUser { sub: sub.into(), display_name: sub.into(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+            profile_id: None, auth_method: "oidc".into(),
+            username: None, avatar: None }
+    }
+
+    #[tokio::test]
+    async fn taxonomy_scope_isolation_and_pending_claim() {
+        let pool = test_pool().await;
+        let mk = |sql: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap() }
+        };
+        let board_a = mk("INSERT INTO school_boards (name, created_at) VALUES ('A', 1) RETURNING id").await;
+        let board_b = mk("INSERT INTO school_boards (name, created_at) VALUES ('B', 1) RETURNING id").await;
+        let school_a: i64 = sqlx::query_scalar(
+            "INSERT INTO schools (board_id, name, created_at) VALUES ($1, 'SA', 1) RETURNING id")
+            .bind(board_a).fetch_one(&pool).await.unwrap();
+        let school_b: i64 = sqlx::query_scalar(
+            "INSERT INTO schools (board_id, name, created_at) VALUES ($1, 'SB', 1) RETURNING id")
+            .bind(board_b).fetch_one(&pool).await.unwrap();
+        sqlx::query("INSERT INTO board_admin_boards (sub, board_id) VALUES ('ba', $1)")
+            .bind(board_a).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO school_admin_schools (sub, school_id) VALUES ('sa', $1)")
+            .bind(school_b).execute(&pool).await.unwrap();
+        let ba = user("ba", &["board_admin"]);
+        let sa = user("sa", &["school_admin"]);
+        let site = user("root", &["site_admin"]);
+        // Board admin: own board + its schools, never board B.
+        assert_eq!(board_scope(&pool, &ba).await, vec![board_a]);
+        assert_eq!(school_scope(&pool, &ba).await, vec![school_a]);
+        // School admin: only their school, no board reach.
+        assert!(board_scope(&pool, &sa).await.is_empty());
+        assert_eq!(school_scope(&pool, &sa).await, vec![school_b]);
+        assert_eq!(school_scope(&pool, &site).await.len(), 2);
+        // Pending-username scope rebinds at first login.
+        sqlx::query("INSERT INTO teacher_schools (teacher_sub, school_id, is_primary)                      VALUES ('pending-username:ms.k', $1, 1)")
+            .bind(school_a).execute(&pool).await.unwrap();
+        claim_pending_scopes(&pool, "sub-msk", "Ms.K").await;
+        assert_eq!(teacher_school_ids(&pool, "sub-msk").await, vec![school_a]);
+    }
 }

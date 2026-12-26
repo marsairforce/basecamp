@@ -317,6 +317,8 @@ async fn login_demo(State(st): State<AppState>, Json(req): Json<DemoLogin>) -> R
         "teacher" => ("demo-teacher", vec![auth::ROLE_TEACHER.into()]),
         "content_admin" => ("demo-content", vec![auth::ROLE_CONTENT.into()]),
         "site_admin" => ("demo-site", vec![auth::ROLE_SITE.into()]),
+        "board_admin" => ("demo-board", vec![auth::ROLE_BOARD.into()]),
+        "school_admin" => ("demo-school", vec![auth::ROLE_SCHOOL.into()]),
         _ => return err(StatusCode::BAD_REQUEST, "unknown demo role").into_response(),
     };
     let profile_id: Option<i64> = sqlx::query_scalar(
@@ -369,13 +371,33 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
             }));
         }
     }
-    let recs: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, skill, note, source FROM recommendations \
-         WHERE student_id = $1 AND done = 0 ORDER BY created_at DESC",
+    // Recommended shelf: assignments from ALL the student's
+    // teachers/classes (multi-class enrolment is normal), each
+    // labelled by who assigned it and from which classroom /
+    // school, so two teachers' work never blurs together.
+    let recs: Vec<(i64, String, String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT r.id, r.skill, r.note, r.source, r.by_sub, r.classroom_name, \
+         r.school_name, r.board_name FROM recommendations r \
+         WHERE r.student_id = $1 AND r.done = 0 ORDER BY r.created_at DESC",
     ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
-    let recommended: Vec<serde_json::Value> = recs.iter().filter_map(|(id, slug, note, source)| {
+    let assigner_names: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT sub, display_name, username FROM app_users")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let profile_names: Vec<(String, String)> = sqlx::query_as(
+        "SELECT janus_sub, display_name FROM profiles")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    let name_of = |sub: &str| assigner_names.iter().find(|n| n.0 == sub)
+        .map(|n| if !n.1.is_empty() { n.1.clone() } else { n.2.clone() })
+        .filter(|n| !n.is_empty())
+        .or_else(|| profile_names.iter().find(|n| n.0 == sub).map(|n| n.1.clone()))
+        .unwrap_or_else(|| sub.to_string());
+    let recommended: Vec<serde_json::Value> = recs.iter()
+        .filter_map(|(id, slug, note, source, by_sub, classroom_name, school_name, board_name)| {
         skills.iter().find(|s| &s.slug == slug).map(|s| serde_json::json!({
             "id": id, "skill": skill_json(s, true), "note": note, "source": source,
+            "assigned_by": name_of(by_sub),
+            "classroom_name": classroom_name, "school_name": school_name,
+            "board_name": board_name,
         }))
     }).collect();
     let badges: Vec<String> = sqlx::query_scalar(
@@ -409,6 +431,7 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
             .collect::<Vec<_>>(),
         "balance": balance(&st.pool, student_id).await,
         "streak": streak_of(&st.pool, student_id).await,
+        "calendar": people::calendar_payload(&st, &user).await,
         "goals": {
             "minutes_math": goals.0, "minutes_language": goals.1,
             "days_per_week": goals.2,
@@ -776,6 +799,8 @@ struct RecRow {
     note: String, done: bool, created_at: i64, done_at: i64, set_id: i64,
     classroom_name: String,
     school_year_label: String,
+    school_name: String,
+    board_name: String,
 }
 #[derive(Clone)]
 struct SetRow {
@@ -814,6 +839,8 @@ fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
             "note": r.note,
             "classroom_name": r.classroom_name,
             "school_year_label": r.school_year_label,
+            "school_name": r.school_name,
+            "board_name": r.board_name,
         })));
     }
     for set in sets {
@@ -834,6 +861,8 @@ fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
             "note": "",
             "classroom_name": "",
             "school_year_label": "",
+            "school_name": "",
+            "board_name": "",
         })));
     }
     out.sort_by(|a, b| b.0.cmp(&a.0));
@@ -870,24 +899,29 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         "SELECT CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed WHERE student_id = $1",
     ).bind(student_id).fetch_one(&st.pool).await.unwrap_or(0.0);
     // Ledger: assignments + completed sets, newest first.
-    let rec_rows: Vec<(i64, String, String, String, String, i64, i64, i64, i64, String, String)> =
+    let rec_rows: Vec<(i64, String, String, String, String, i64, i64, i64, i64, String, String, String, String)> =
         sqlx::query_as(
             "SELECT r.id, r.skill, r.by_sub, r.source, r.note, r.done, \
-             r.created_at, r.done_at, r.set_id, r.classroom_name, r.school_year_label FROM recommendations r \
+             r.created_at, r.done_at, r.set_id, r.classroom_name, r.school_year_label, r.school_name, r.board_name FROM recommendations r \
              WHERE r.student_id = $1 ORDER BY r.created_at DESC LIMIT 200",
         ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let names: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT sub, display_name, username FROM app_users",
     ).fetch_all(&st.pool).await.unwrap_or_default();
+    let profile_names: Vec<(String, String)> = sqlx::query_as(
+        "SELECT janus_sub, display_name FROM profiles")
+        .fetch_all(&st.pool).await.unwrap_or_default();
     let name_of = |sub: &str| names.iter().find(|n| n.0 == sub)
         .map(|n| if !n.1.is_empty() { n.1.clone() }
                  else if !n.2.is_empty() { n.2.clone() }
-                 else { sub.to_string() })
+                 else { String::new() })
+        .filter(|n| !n.is_empty())
+        .or_else(|| profile_names.iter().find(|n| n.0 == sub).map(|n| n.1.clone()))
         .unwrap_or_else(|| sub.to_string());
     let recs: Vec<RecRow> = rec_rows.into_iter().map(|r| RecRow {
         id: r.0, skill: r.1, by_name: name_of(&r.2), source: r.3,
         note: r.4, done: r.5 == 1, created_at: r.6, done_at: r.7, set_id: r.8,
-        classroom_name: r.9, school_year_label: r.10,
+        classroom_name: r.9, school_year_label: r.10, school_name: r.11, board_name: r.12,
     }).collect();
     let set_rows: Vec<(i64, String, i64, f64, i64, i64, String, i64)> =
         sqlx::query_as(
@@ -949,6 +983,7 @@ async fn parent_children(State(st): State<AppState>, Extension(user): Extension<
     ).bind(&user.sub).fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({
         "children": out,
+        "calendar": people::calendar_payload(&st, &user).await,
         "pending_redemptions": pending.iter().map(|r| serde_json::json!({
             "id": r.0, "student_id": r.1, "name": r.2, "price": r.3,
         })).collect::<Vec<_>>(),
@@ -996,30 +1031,42 @@ async fn recommend(st: &AppState, user: &CurrentUser, body: &RecommendReq,
     check_linked(st, user, body.student_id, table, col).await?;
     // Snapshot the assigning classroom's name from the DB (never
     // trust a client-sent name); parent assigns have none.
-    let (classroom_id, classroom_name, school_year_label) = match body.classroom_id.filter(|id| *id > 0) {
+    let (classroom_id, classroom_name, school_year_label, school_name, board_name) =
+        match body.classroom_id.filter(|id| *id > 0) {
         Some(cid) if source == "teacher" => {
-            let row: Option<(String, String, String)> = sqlx::query_as(
-                "SELECT c.name, COALESCE(y.label, ''), c.status FROM classrooms c \
+            // Snapshot taxonomy context from the DB (never trust
+            // client-sent names): classroom, year, school, board.
+            let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+                "SELECT c.name, COALESCE(y.label, ''), c.status, c.teacher_sub, \
+                 COALESCE(s.name, ''), COALESCE(b.name, '') FROM classrooms c \
                  LEFT JOIN school_years y ON y.id = c.school_year_id \
-                 WHERE c.id = $1 AND c.teacher_sub = $2",
-            ).bind(cid).bind(&user.sub).fetch_optional(&st.pool).await.ok().flatten();
+                 LEFT JOIN schools s ON s.id = c.school_id \
+                 LEFT JOIN school_boards b ON b.id = s.board_id \
+                 WHERE c.id = $1",
+            ).bind(cid).fetch_optional(&st.pool).await.ok().flatten();
             match row {
-                Some((_, _, st_)) if st_ == "closed" =>
+                Some((_, _, st_, _, _, _)) if st_ == "closed" =>
                     return Err(err(StatusCode::CONFLICT,
                         "this classroom is closed (complete) — no new assignments")),
-                Some((n, y, _)) => (cid, n, y),
-                None => (0, String::new(), String::new()),
+                // Own classroom, or taxonomy admin assigning in
+                // a classroom inside their scope (checked via
+                // teacher_links link above for the student).
+                Some((n, y, _, t, sn, bn)) if t == user.sub
+                    || user.has(auth::ROLE_SITE) || user.has(auth::ROLE_BOARD)
+                    || user.has(auth::ROLE_SCHOOL) => (cid, n, y, sn, bn),
+                _ => (0, String::new(), String::new(), String::new(), String::new()),
             }
         }
-        _ => (0, String::new(), String::new()),
+        _ => (0, String::new(), String::new(), String::new(), String::new()),
     };
     sqlx::query(
         "INSERT INTO recommendations (student_id, skill, by_sub, note, created_at, source, \
-         classroom_id, classroom_name, school_year_label) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+         classroom_id, classroom_name, school_year_label, school_name, board_name) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     ).bind(body.student_id).bind(&body.skill).bind(&user.sub)
     .bind(body.note.clone().unwrap_or_default()).bind(auth::now()).bind(source)
     .bind(classroom_id).bind(classroom_name).bind(school_year_label)
+    .bind(school_name).bind(board_name)
     .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -1381,7 +1428,11 @@ async fn teacher_roster(State(st): State<AppState>, Extension(user): Extension<C
             "analytics": analytics(&st, id).await,
         }));
     }
-    Ok(Json(serde_json::json!({ "students": out })))
+    let schools = people::my_schools(axum::extract::State(st.clone()),
+        axum::extract::Extension(user.clone())).await
+        .map(|Json(v)| v["schools"].clone()).unwrap_or_default();
+    Ok(Json(serde_json::json!({ "students": out, "schools": schools,
+        "calendar": people::calendar_payload(&st, &user).await })))
 }
 
 async fn notifications(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
@@ -1481,7 +1532,11 @@ async fn content_export(State(st): State<AppState>) -> Response {
     }
 }
 
-async fn admin_profiles(State(st): State<AppState>) -> ApiResult {
+async fn admin_profiles(State(st): State<AppState>,
+    Extension(user): Extension<CurrentUser>) -> ApiResult {
+    if !user.has(auth::ROLE_SITE) {
+        return Err(err(StatusCode::FORBIDDEN, "site admin only"));
+    }
     let rows: Vec<(i64, String, String, String, i64)> = sqlx::query_as(
         "SELECT id, janus_sub, display_name, kind, enabled FROM profiles ORDER BY kind, display_name",
     ).fetch_all(&st.pool).await.unwrap_or_default();
@@ -1498,9 +1553,13 @@ async fn admin_profiles(State(st): State<AppState>) -> ApiResult {
 #[derive(Deserialize)]
 struct ToggleProfile { enabled: bool }
 
-async fn admin_profile_toggle(State(st): State<AppState>, Path(id): Path<i64>,
+async fn admin_profile_toggle(State(st): State<AppState>,
+    Extension(user): Extension<CurrentUser>, Path(id): Path<i64>,
     Json(body): Json<ToggleProfile>) -> ApiResult
 {
+    if !user.has(auth::ROLE_SITE) {
+        return Err(err(StatusCode::FORBIDDEN, "site admin only"));
+    }
     sqlx::query("UPDATE profiles SET enabled = $1 WHERE id = $2")
         .bind(body.enabled as i64).bind(id).execute(&st.pool).await.map_err(db_err)?;
     if !body.enabled {
@@ -1514,7 +1573,7 @@ async fn admin_profile_toggle(State(st): State<AppState>, Path(id): Path<i64>,
 
 async fn seed_demo(pool: &Pool) -> anyhow::Result<()> {
     let existing: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM profiles WHERE janus_sub LIKE 'demo-%'",
+        "SELECT COUNT(*) FROM profiles WHERE janus_sub = 'demo-student'",
     ).fetch_one(pool).await?;
     if existing > 0 {
         return Ok(());
@@ -1742,8 +1801,13 @@ async fn main() -> anyhow::Result<()> {
 
     let config = AuthConfig::from_env()?;
     let janus = config.mode == auth::AuthMode::Janus;
+    // Default board/school adopt existing classrooms (R4A);
+    // Ontario closures seed for 2026-2027 as editable records.
+    people::ensure_default_taxonomy(&pool, !janus).await;
+    people::ensure_ontario_closures(&pool).await;
     if !janus {
         seed_demo(&pool).await?;
+        people::ensure_default_taxonomy(&pool, true).await;
     }
     // Item-signing secret: env, else generated once and persisted.
     let secret = match std::env::var("ITEM_SECRET") {
@@ -1826,6 +1890,19 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/people/invites", get(people::list_invites))
         .route("/api/people/invites/{id}/revoke", post(people::revoke_invite))
         .route("/api/invites/claim", post(people::claim_invite))
+        .route("/api/admin/boards", get(people::list_boards).post(people::create_board))
+        .route("/api/admin/boards/{id}", put(people::update_board).delete(people::delete_board))
+        .route("/api/admin/schools", get(people::list_schools).post(people::create_school))
+        .route("/api/admin/schools/{id}", put(people::update_school).delete(people::delete_school))
+        .route("/api/admin/taxonomy-people", get(people::taxonomy_people))
+        .route("/api/admin/teacher-schools", post(people::add_teacher_school))
+        .route("/api/admin/teacher-schools/remove", post(people::remove_teacher_school))
+        .route("/api/admin/admin-scopes", post(people::set_admin_scope))
+        .route("/api/admin/admin-scopes/remove", post(people::remove_admin_scope))
+        .route("/api/admin/closures", get(people::list_closures).post(people::create_closure))
+        .route("/api/admin/closures/{id}", put(people::update_closure).delete(people::delete_closure))
+        .route("/api/teacher/schools", get(people::my_schools))
+        .route("/api/calendar", get(people::get_calendar))
         .route("/api/admin/profiles", get(admin_profiles))
         .route("/api/admin/profiles/{id}", post(admin_profile_toggle))
         .with_state(state)
@@ -1865,6 +1942,7 @@ mod ledger_tests {
             source: source.into(), note: String::new(), done,
             created_at: 100, done_at: if done { 200 } else { 0 },
             set_id, classroom_name: "R4A".into(), school_year_label: "2026-2027".into(),
+            school_name: "Default School".into(), board_name: "Default School Board".into(),
         }
     }
     fn set(id: i64, source: &str, rec_id: i64, at: i64) -> SetRow {
@@ -1876,6 +1954,26 @@ mod ledger_tests {
     }
     fn name(_: &str) -> (String, String) {
         ("Number bonds".into(), "mathematics".into())
+    }
+
+    #[test]
+    fn multi_class_assignments_both_labelled_no_duplication() {
+        // Child in two classes, different teachers assigning
+        // different skills: ledger shows both, each labelled by
+        // teacher/classroom/school, exactly once.
+        let mut a = rec(1, "teacher", false, 0);
+        a.by_name = "Ms A".into(); a.classroom_name = "R4A".into();
+        let mut b = rec(2, "teacher", true, 9);
+        b.by_name = "Mr B".into(); b.classroom_name = "Music 4".into();
+        b.school_name = "Other School".into(); b.skill = "rhyme".into();
+        let rows = derive_ledger(&[a, b], &[set(9, "teacher", 2, 300)], &name);
+        assert_eq!(rows.len(), 2);
+        let labels: Vec<String> = rows.iter().map(|r| format!("{}|{}|{}",
+            r["assigned_by"].as_str().unwrap(),
+            r["classroom_name"].as_str().unwrap(),
+            r["school_name"].as_str().unwrap())).collect();
+        assert!(labels.contains(&"Ms A|R4A|Default School".to_string()));
+        assert!(labels.contains(&"Mr B|Music 4|Other School".to_string()));
     }
 
     #[test]
