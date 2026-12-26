@@ -44,7 +44,12 @@ pub const ROLE_PARENT: &str = "parent";
 pub const ROLE_TEACHER: &str = "teacher";
 pub const ROLE_CONTENT: &str = "content_admin";
 pub const ROLE_SITE: &str = "site_admin";
-pub const ALL_ROLES: [&str; 5] = [ROLE_STUDENT, ROLE_PARENT, ROLE_TEACHER, ROLE_CONTENT, ROLE_SITE];
+/// Scoped taxonomy admins: the Janus grant says the role, local
+/// side tables (board_admin_boards / school_admin_schools) say
+/// which board/school it covers. No scope rows = no reach.
+pub const ROLE_BOARD: &str = "board_admin";
+pub const ROLE_SCHOOL: &str = "school_admin";
+pub const ALL_ROLES: [&str; 7] = [ROLE_STUDENT, ROLE_PARENT, ROLE_TEACHER, ROLE_CONTENT, ROLE_SITE, ROLE_BOARD, ROLE_SCHOOL];
 
 /// Placeholder subs for student profiles created before their
 /// Janus account exists/is linked ("create profile, link
@@ -122,6 +127,8 @@ pub fn normalize_roles(roles: &[String]) -> Vec<String> {
     roles.iter().map(|r| match r.as_str() {
         "content-admin" => ROLE_CONTENT.to_string(),
         "site-admin" => ROLE_SITE.to_string(),
+        "board-admin" => ROLE_BOARD.to_string(),
+        "school-admin" => ROLE_SCHOOL.to_string(),
         other => other.to_string(),
     }).collect()
 }
@@ -390,6 +397,9 @@ pub enum Requirement {
     Teacher,
     Content,
     Site,
+    /// Taxonomy admin: site, board, or school admin. Handlers
+    /// scope-check which board/school the caller may touch.
+    TaxonomyAdmin,
 }
 
 pub fn classify(_method: &Method, path: &str) -> Requirement {
@@ -420,12 +430,17 @@ pub fn classify(_method: &Method, path: &str) -> Requirement {
     if path.starts_with("/api/content/") {
         return Requirement::Content;
     }
-    if path.starts_with("/api/admin/") || path.starts_with("/api/settings/") {
+    if path.starts_with("/api/settings/") {
         // Settings (incl. the database-backend wizard) is site
         // admin only. The wizard handlers also gate themselves;
         // this rule is defense in depth so a PIN/parent session
         // is refused by the middleware before any handler runs.
         return Requirement::Site;
+    }
+    if path.starts_with("/api/admin/") {
+        // Taxonomy admin surfaces; site-only handlers inside
+        // (profiles, school years, scope assignment) re-check.
+        return Requirement::TaxonomyAdmin;
     }
     Requirement::AnyRole
 }
@@ -451,9 +466,10 @@ pub fn authorize(req: Requirement, user: Option<&CurrentUser>) -> Result<(), Sta
                 Requirement::AnyRole => true,
                 Requirement::Student => u.has(ROLE_STUDENT) || u.has(ROLE_SITE),
                 Requirement::Parent => u.has(ROLE_PARENT) || u.has(ROLE_SITE),
-                Requirement::Teacher => u.has(ROLE_TEACHER) || u.has(ROLE_SITE),
+                Requirement::Teacher => u.has(ROLE_TEACHER) || u.has(ROLE_SITE) || u.has(ROLE_BOARD) || u.has(ROLE_SCHOOL),
                 Requirement::Content => u.has(ROLE_CONTENT) || u.has(ROLE_SITE),
                 Requirement::Site => u.has(ROLE_SITE),
+                Requirement::TaxonomyAdmin => u.has(ROLE_SITE) || u.has(ROLE_BOARD) || u.has(ROLE_SCHOOL),
                 Requirement::Public | Requirement::Authenticated => true,
             };
             if ok { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
@@ -914,7 +930,7 @@ async fn callback(State(state): State<AuthState>,
     // flipping kind would orphan the PIN login and the child's
     // mastery/coins. (Roles for authorization come from
     // app_users at request time, not from kind.)
-    let kind = [ROLE_SITE, ROLE_CONTENT, ROLE_TEACHER, ROLE_PARENT, ROLE_STUDENT]
+    let kind = [ROLE_SITE, ROLE_BOARD, ROLE_SCHOOL, ROLE_CONTENT, ROLE_TEACHER, ROLE_PARENT, ROLE_STUDENT]
         .iter().find(|r| roles.iter().any(|x| x == *r)).copied().unwrap_or(ROLE_STUDENT);
     let profile_id: Option<i64> = match &existing {
         Some((id, existing_kind, pin_hash, _)) => {
@@ -944,6 +960,7 @@ async fn callback(State(state): State<AuthState>,
     // email or this username bind now (token claim is the other
     // path, for email mismatch). Best-effort: a claim failure
     // must not block the login itself.
+    crate::people::claim_pending_scopes(&state.pool, &claims.sub, &username).await;
     let _ = crate::people::claim_matching_invites(&state.pool, &claims.sub,
         &username, claims.email.as_deref().unwrap_or(""),
         claims.email_verified == Some(true)).await;
