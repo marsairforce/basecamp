@@ -242,6 +242,20 @@
 	// Tombstone fields, same block for board and school:
 	// name, slug (blank = derive from name), description,
 	// city/address, phone, email, website.
+	// Dice pip layouts in a 3x4 grid (x: 0..2, y: 0..3);
+	// 1-6 are the standard faces, 7-10 extend them for d10.
+	const DICE_PIPS: Record<number, [number, number][]> = {
+		1: [[1, 1.5]],
+		2: [[0, 0], [2, 3]],
+		3: [[0, 0], [1, 1.5], [2, 3]],
+		4: [[0, 0], [2, 0], [0, 3], [2, 3]],
+		5: [[0, 0], [2, 0], [1, 1.5], [0, 3], [2, 3]],
+		6: [[0, 0], [2, 0], [0, 1.5], [2, 1.5], [0, 3], [2, 3]],
+		7: [[0, 0], [2, 0], [1, 0.75], [0, 1.5], [2, 1.5], [0, 3], [2, 3]],
+		8: [[0, 0], [2, 0], [0, 1], [2, 1], [0, 2], [2, 2], [0, 3], [2, 3]],
+		9: [[0, 0], [1, 0], [2, 0], [0, 1.5], [1, 1.5], [2, 1.5], [0, 3], [1, 3], [2, 3]],
+		10: [[0, 0], [2, 0], [0, 1], [1, 1], [2, 1], [0, 2], [1, 2], [2, 2], [0, 3], [2, 3]],
+	};
 	const blankBoard = () => ({ id: 0, name: '', slug: '', description: '',
 		city: '', address: '', phone: '', email: '', website: '' });
 	const blankSchool = (board_id = 0) => ({ id: 0, board_id, name: '', slug: '',
@@ -1944,8 +1958,23 @@
 {#snippet figureSvg(figure: string)}
 	{#if figure}
 		{@const f = JSON.parse(figure)}
-		<svg class="figure" viewBox="0 0 300 270" role="img" aria-label="Geometry figure">
-			{#if f.shape === 'gate'}
+		<svg class="figure" viewBox="0 0 300 270" role="img"
+			aria-label={f.shape === 'dice' ? `Dice showing ${f.values.join(' and ')}` : 'Geometry figure'}>
+			{#if f.shape === 'dice'}
+				{@const n = f.values.length}
+				{@const size = n === 1 ? 150 : n === 2 ? 128 : 92}
+				{@const gap = 14}
+				{@const x0 = (300 - (n * size + (n - 1) * gap)) / 2}
+				{@const y0 = (270 - size) / 2}
+				{#each f.values as v, i}
+					{@const x = x0 + i * (size + gap)}
+					<rect x={x} y={y0} width={size} height={size} rx={size * 0.16} class="die" />
+					{#each DICE_PIPS[v] ?? [] as [px, py]}
+						<circle cx={x + size * (0.24 + px * 0.26)} cy={y0 + size * (0.2 + py * 0.2)}
+							r={size * 0.085} class="pip" />
+					{/each}
+				{/each}
+			{:else if f.shape === 'gate'}
 				<line x1="20" y1="95" x2="90" y2="95" class="fig-line" />
 				{#if f.gate !== 'NOT'}<line x1="20" y1="175" x2="90" y2="175" class="fig-line" />{/if}
 				{#if f.gate === 'AND' || f.gate === 'NAND'}
@@ -2077,7 +2106,7 @@
 			<ol class="preview-list">
 				{#each previewItems as it}
 					<li>
-						<p class="prompt">{it.prompt}</p>
+						<p class="prompt" class:mono={it.prompt.includes('─')}>{it.prompt}</p>
 						{@render figureSvg(it.figure ?? '')}
 						{#if it.kind === 'grid-pin'}{@render gridMap(false)}{/if}
 						{#if it.kind === 'choice'}
@@ -2099,6 +2128,11 @@
 								<div>{#each it.left as l}<button class="big" disabled>{l}</button>{/each}</div>
 								<div>{#each it.right as r}<button class="big" disabled>{r}</button>{/each}</div>
 							</div>
+						{:else if it.kind === 'sort-columns'}
+							<div class="sort-cols" style="grid-template-columns: repeat({it.right.length}, 1fr)">
+								{#each it.right as col}<div class="sort-col"><h3>{col}</h3></div>{/each}
+							</div>
+							<p class="muted">Sort: {it.left.join(' · ')}</p>
 						{/if}
 						{#if previewShowAnswers}
 							<p class="good">Answer: {it.answer}</p>
@@ -2231,7 +2265,7 @@
 		</div>
 		<div class="progress"><div style="width:{(idx / playing.items.length) * 100}%"></div></div>
 
-		<p class="prompt">{item.prompt}</p>
+		<p class="prompt" class:mono={item.prompt.includes('─')}>{item.prompt}</p>
 		{@render figureSvg(item.figure ?? '')}
 
 		{#if item.kind === 'choice'}
@@ -2293,6 +2327,31 @@
 			</div>
 			<button class="primary big" disabled={!!feedback?.done}
 				onclick={() => submit(JSON.stringify(matchPairs))}>Check matches</button>
+		{:else if item.kind === 'sort-columns'}
+			<p class="muted">Drag each one into its column, or tap it, then tap the column. Tap a placed one to take it back.</p>
+			<div class="choices">
+				{#each item.left.filter((l: string) => !matchPairs[l]) as l}
+					<button class="big" class:active={matchSel === l}
+						draggable="true" ondragstart={() => (matchSel = l)}
+						onclick={() => (matchSel = l)}>{l}</button>
+				{/each}
+			</div>
+			<div class="sort-cols" style="grid-template-columns: repeat({item.right.length}, 1fr)">
+				{#each item.right as col}
+					<div class="sort-col" role="button" tabindex="0"
+						ondragover={(e) => e.preventDefault()}
+						ondrop={() => { if (matchSel) { matchPairs = { ...matchPairs, [matchSel]: col }; matchSel = null; } }}
+						onclick={() => { if (matchSel) { matchPairs = { ...matchPairs, [matchSel]: col }; matchSel = null; } }}
+						onkeydown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && matchSel) { matchPairs = { ...matchPairs, [matchSel]: col }; matchSel = null; } }}>
+						<h3>{col}</h3>
+						{#each item.left.filter((l: string) => matchPairs[l] === col) as l}
+							<button class="big" onclick={(e) => { e.stopPropagation(); const { [l]: _gone, ...rest } = matchPairs; matchPairs = rest; }}>{l}</button>
+						{/each}
+					</div>
+				{/each}
+			</div>
+			<button class="primary big" disabled={!!feedback?.done}
+				onclick={() => submit(JSON.stringify(matchPairs))}>Check my sorting</button>
 		{:else if item.kind === 'map-pin'}
 			<p class="muted">Tap the map to drop your pin, or pick from the list (keyboard friendly).</p>
 			{@render canadaMap(MAP_REGIONS, true)}
@@ -4455,6 +4514,7 @@
 	.login-panel:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.player { max-width: 760px; margin: 0 auto; }
 	.prompt { font-size: 1.7rem; font-weight: 650; white-space: pre-wrap; margin: 1.2rem 0; }
+	.prompt.mono { font-family: ui-monospace, monospace; letter-spacing: 0.08em; line-height: 1.35; }
 	.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; }
 	.entry { font-size: 1.5rem; width: 12rem; text-align: center; }
 	.progress { height: 8px; background: var(--panel-2); border-radius: 99px; overflow: hidden; }
@@ -4465,6 +4525,8 @@
 	.line-value { font-size: 2.2rem; font-weight: 800; text-align: center; margin: 0.4rem; }
 	.figure { width: min(340px, 100%); height: auto; display: block; margin: 0 auto 1rem; }
 	.fig-shape { fill: #2a4a6a; stroke: #9fd0ff; stroke-width: 4; }
+	.die { fill: #f4f1e8; stroke: #9fd0ff; stroke-width: 4; }
+	.pip { fill: #1c2430; }
 	.fig-line { stroke: #9fd0ff; stroke-width: 5; stroke-linecap: round; }
 	.fig-label { fill: var(--text); font-size: 22px; }
 	.grid-line { stroke: #3a5a4a; stroke-width: 2; }
@@ -4473,6 +4535,10 @@
 	.map-region:hover { fill: #3a6a4f; }
 	.map-pin-dot { fill: var(--accent); stroke: #fff; stroke-width: 3; }
 	.match { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem; }
+	.sort-cols { display: grid; gap: 0.8rem; margin-bottom: 1rem; }
+	.sort-col { border: 2px dashed var(--border); border-radius: 12px; padding: 0.7rem;
+		min-height: 9rem; display: grid; align-content: start; gap: 0.5rem; }
+	.sort-col h3 { margin: 0 0 0.3rem; text-align: center; }
 	.match div { display: grid; gap: 0.6rem; align-content: start; }
 	.match button.paired { border-color: var(--good); }
 	.coins { font-size: 1.4rem; font-weight: 750; color: var(--accent); }
