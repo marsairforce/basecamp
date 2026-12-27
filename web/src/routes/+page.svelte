@@ -46,6 +46,11 @@
 	let goalsForm = $state({ minutes_math: 15, minutes_language: 15, days_per_week: 5 });
 	let rewards = $state<any[]>([]);
 	let rewardForm = $state<any>({ id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 });
+	// Parent levels: dashboard -> add-child / reward detail /
+	// reward edit, instead of forms piled under the dashboard.
+	let parentLevel = $state<'home' | 'add-child' | 'reward' | 'reward-edit' | 'reward-new'>('home');
+	let detailRewardId = $state(0);
+	const detailReward = $derived(rewards.find((r: any) => r.id === detailRewardId) ?? null);
 	let newStudent = $state({ display_name: '', avatar: '🦊', pin: '', janus_sub: '' });
 	let unlinked = $state<any[]>([]);
 	let recommendSkill = $state('');
@@ -64,7 +69,7 @@
 	// with add/edit student as its own level. The hash carries
 	// the level (#teacher/classroom/3/student/7/edit/parent)
 	// so back button and deep links work.
-	let teacherLevel = $state<'list' | 'classroom' | 'student' | 'add-student' | 'edit-student'>('list');
+	let teacherLevel = $state<'list' | 'new-classroom' | 'classroom' | 'edit-classroom' | 'student' | 'add-student' | 'edit-student'>('list');
 	let teacherTab = $state<'student' | 'parent'>('student');
 	let newClassroomName = $state('');
 	let schoolYears = $state<any[]>([]);
@@ -117,6 +122,9 @@
 	let contentSkills = $state<any[]>([]);
 	let contentWords = $state<any[]>([]);
 	let editSkill = $state<any>(null);
+	let contentLevel = $state<'list' | 'skill' | 'skill-edit' | 'word-new'>('list');
+	let detailSkillSlug = $state('');
+	const detailSkill = $derived(contentSkills.find((x: any) => x.slug === detailSkillSlug) ?? null);
 	let newWord = $state({ word: '', level: 1, kind: 'sight', hint: '' });
 	let adminData = $state<any>(null);
 
@@ -144,9 +152,24 @@
 		description: '', city: '', address: '', phone: '', email: '', website: '' });
 	let boardForm = $state<any>(blankBoard());
 	let schoolForm = $state<any>(blankSchool());
-	let selectedBoardId = $state(0); // breadcrumb board -> schools
-	let scopeForm = $state<any>({ role: 'board_admin', sub: '', username: '', board_id: 0, school_id: 0 });
+	let selectedBoardId = $state(0); // schools list filtered to one board
+	// Admin levels (fleet pattern): list -> read-only detail ->
+	// edit, New as its own screen; hash carries the level
+	// (#board-admin/schools/3/edit) so back/deep links work.
+	// No add/edit form sits under a list table any more.
+	let adminLevel = $state('list');
+	let detailBoardId = $state(0);
+	let detailSchoolId = $state(0);
+	let detailClosureId = $state(0);
+	let detailYearId = $state(0);
+	let detailProfileId = $state(0);
+	const detailBoard = $derived(boards.find((b: any) => b.id === detailBoardId) ?? null);
+	const detailSchool = $derived(schools.find((x: any) => x.id === detailSchoolId) ?? null);
 	let closures = $state<any[]>([]);
+	const detailClosure = $derived(closures.find((c: any) => c.id === detailClosureId) ?? null);
+	const detailYear = $derived(schoolYears.find((y: any) => y.id === detailYearId) ?? null);
+	const detailProfile = $derived(adminData?.profiles?.find((x: any) => x.id === detailProfileId) ?? null);
+	let scopeForm = $state<any>({ role: 'board_admin', sub: '', username: '', board_id: 0, school_id: 0 });
 	let closureYearId = $state(0);
 	let closureForm = $state<any>({ id: 0, school_year_id: 0, board_id: 0, school_id: 0,
 		name: '', kind: 'pa', starts_on: '', ends_on: '' });
@@ -237,6 +260,8 @@
 		await route();
 		if (claimNotice) notice = claimNotice;
 		window.addEventListener('hashchange', () => {
+			if (location.hash === '#parent') parentLevel = 'home';
+			if (location.hash === '#content') contentLevel = 'list';
 			// Deep links into admin surfaces, e.g.
 			// #board-admin/schools, #school-admin/teachers,
 			// #settings/database.
@@ -307,15 +332,15 @@
 	});
 	function switchView(id: string) {
 		if (id === 'student') loadStudent();
-		else if (id === 'parent') loadParent();
+		else if (id === 'parent') { parentLevel = 'home'; loadParent(); }
 		else if (id === 'teacher') {
 			if (!location.hash.startsWith('#teacher')) location.hash = 'teacher';
 			loadTeacher();
 		}
-		else if (id === 'content') loadContent();
-		else if (id === 'board') loadAdmin('board', 'boards');
-		else if (id === 'school') loadAdmin('school', 'schools');
-		else if (id === 'settings') loadAdmin('settings', 'profiles');
+		else if (id === 'content') { contentLevel = 'list'; loadContent(); }
+		else if (id === 'board') { history.pushState(null, '', '#board-admin/boards'); loadAdmin('board', 'boards'); }
+		else if (id === 'school') { history.pushState(null, '', '#school-admin/schools'); loadAdmin('school', 'schools'); }
+		else if (id === 'settings') { history.pushState(null, '', '#settings/profiles'); loadAdmin('settings', 'profiles'); }
 	}
 	function adminHashTarget(): { surface: 'settings' | 'board' | 'school'; tab: string } | null {
 		const h = location.hash;
@@ -538,10 +563,13 @@
 			const body = { student_id: selectedChild, name: rewardForm.name,
 				price: Number(rewardForm.price), stock: Number(rewardForm.stock),
 				cooldown_days: Number(rewardForm.cooldown_days) };
-			if (rewardForm.id) await put(`/api/parent/rewards/${rewardForm.id}`, body);
-			else await post('/api/parent/rewards', body);
+			let id = rewardForm.id;
+			if (id) await put(`/api/parent/rewards/${id}`, body);
+			else id = (await post('/api/parent/rewards', body)).id ?? 0;
 			rewardForm = { id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 };
 			await loadRewards();
+			detailRewardId = id;
+			parentLevel = id ? 'reward' : 'home';
 			notice = 'Reward saved.';
 		});
 	}
@@ -549,6 +577,7 @@
 		await guard(async () => {
 			await api(`/api/parent/rewards/${id}`, { method: 'DELETE' });
 			await loadRewards();
+			if (detailRewardId === id) { detailRewardId = 0; parentLevel = 'home'; }
 		});
 	}
 	async function decide(id: number, action: string) {
@@ -564,7 +593,7 @@
 			notice = r.linked === false && auth.me?.mode === 'janus'
 				? 'Student saved. Link their Janus account (grant the student role there first) before the PIN can log in.'
 				: 'Student saved. They can log in with their PIN on this device (it is now remembered here).';
-			if (role === 'parent') await loadParent(); else await loadTeacher();
+			if (role === 'parent') { parentLevel = 'home'; await loadParent(); } else await loadTeacher();
 		});
 	}
 	async function doResetPin(role: 'parent' | 'teacher' = 'parent') {
@@ -614,11 +643,13 @@
 		await guard(async () => {
 			const body = { label: yearForm.label.trim(),
 				starts_on: yearForm.starts_on, ends_on: yearForm.ends_on };
-			if (yearForm.id) await put(`/api/admin/school-years/${yearForm.id}`, body);
-			else await post('/api/admin/school-years', body);
+			let id = yearForm.id;
+			if (id) await put(`/api/admin/school-years/${id}`, body);
+			else id = (await post('/api/admin/school-years', body)).id ?? 0;
 			yearForm = { id: 0, label: '', starts_on: '', ends_on: '' };
 			await loadSchoolYears(true);
 			notice = 'School year saved.';
+			goAdmin('school-years', id ? `/${id}` : '');
 		});
 	}
 	async function deleteSchoolYear(id: number) {
@@ -626,6 +657,7 @@
 			await api(`/api/admin/school-years/${id}`, { method: 'DELETE' });
 			await loadSchoolYears(true);
 			notice = 'School year deleted.';
+			goAdmin('school-years');
 		});
 	}
 	async function setClassroomStatus(status: string) {
@@ -677,9 +709,14 @@
 	const studentHash = (sid: number) => `${classroomHash()}/student/${sid}`;
 	async function syncTeacherFromHash() {
 		const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
-		// parts: teacher [classroom {id} [add-student | student {sid} [edit [parent]]]]
+		// parts: teacher [new-classroom | classroom {id}
+		//   [edit | add-student | student {sid} [edit [parent]]]]
 		if (parts[0] !== 'teacher' || parts.length === 1) {
 			teacherLevel = 'list'; classroom = null; rosterStudentId = 0;
+			return;
+		}
+		if (parts[1] === 'new-classroom') {
+			teacherLevel = 'new-classroom'; classroom = null; rosterStudentId = 0;
 			return;
 		}
 		if (parts[1] !== 'classroom' || !Number(parts[2])) {
@@ -710,6 +747,9 @@
 				} else {
 					teacherLevel = 'student';
 				}
+			} else if (parts[3] === 'edit') {
+				teacherLevel = 'edit-classroom';
+				rosterStudentId = 0;
 			} else {
 				teacherLevel = 'classroom';
 				rosterStudentId = 0;
@@ -745,6 +785,7 @@
 			});
 			await refreshClassroom();
 			notice = 'Classroom saved.';
+			goTeacher(classroomHash());
 		});
 	}
 	async function deleteClassroom() {
@@ -938,7 +979,8 @@
 				await refreshClassroom();
 				parentAddedFor = rosterStudentId;
 				parentAdded = `Invite created for ${who} — copy the link in the Invites panel below and send it yourself. Claiming links them to ${studentName}.`;
-				notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
+				parentLevel = 'home';
+			notice = 'Invite created — copy the link below and send it yourself. Basecamp sends no email.';
 			}
 		});
 	}
@@ -1031,8 +1073,11 @@
 				name: editSkill.name, template: editSkill.template,
 				params_json: JSON.stringify(editSkill.params)
 			});
+			const slug = editSkill.slug;
 			editSkill = null;
 			await loadContent();
+			detailSkillSlug = slug;
+			contentLevel = 'skill';
 			notice = 'Skill saved to the user layer.';
 		});
 	}
@@ -1077,16 +1122,19 @@
 				description: boardForm.description.trim(), city: boardForm.city.trim(),
 				address: boardForm.address.trim(), phone: boardForm.phone.trim(),
 				email: boardForm.email.trim(), website: boardForm.website.trim() };
-			if (boardForm.id) await put(`/api/admin/boards/${boardForm.id}`, body);
-			else await post('/api/admin/boards', body);
+			let id = boardForm.id;
+			if (id) await put(`/api/admin/boards/${id}`, body);
+			else id = (await post('/api/admin/boards', body)).id ?? 0;
 			boardForm = blankBoard();
 			await loadTaxonomy(); notice = 'School board saved.';
+			goAdmin('boards', id ? `/${id}` : '');
 		});
 	}
 	async function deleteBoard(id: number) {
 		await guard(async () => {
 			await api(`/api/admin/boards/${id}`, { method: 'DELETE' });
 			await loadTaxonomy(); notice = 'School board deleted.';
+			goAdmin('boards');
 		});
 	}
 	async function saveSchool() {
@@ -1097,16 +1145,19 @@
 				phone: schoolForm.phone.trim(), email: schoolForm.email.trim(),
 				website: schoolForm.website.trim() };
 			if (!body.name) throw new Error('Give the school a name first.');
-			if (schoolForm.id) await put(`/api/admin/schools/${schoolForm.id}`, body);
-			else await post('/api/admin/schools', body);
+			let id = schoolForm.id;
+			if (id) await put(`/api/admin/schools/${id}`, body);
+			else id = (await post('/api/admin/schools', body)).id ?? 0;
 			schoolForm = blankSchool(body.board_id);
 			await loadTaxonomy(); notice = 'School saved.';
+			goAdmin('schools', id ? `/${id}` : '');
 		});
 	}
 	async function deleteSchool(id: number) {
 		await guard(async () => {
 			await api(`/api/admin/schools/${id}`, { method: 'DELETE' });
 			await loadTaxonomy(); notice = 'School deleted.';
+			goAdmin('schools');
 		});
 	}
 	// School admin hiring: known user joins now; username/email
@@ -1137,6 +1188,7 @@
 			hireForm = { ...hireForm, sub: '', username: '', email: '',
 				display_name: '', is_primary: false };
 			await loadTaxonomy();
+			goAdmin('schools', `/${schoolId}`);
 		});
 	}
 	async function removeMembership(teacherSub: string, schoolId: number) {
@@ -1151,8 +1203,13 @@
 			await post('/api/admin/admin-scopes', {
 				role: scopeForm.role, sub: scopeForm.sub, username: scopeForm.username.trim(),
 				board_id: Number(scopeForm.board_id), school_id: Number(scopeForm.school_id) });
+			const role = scopeForm.role;
+			const boardId = Number(scopeForm.board_id);
+			const schoolId = Number(scopeForm.school_id);
 			scopeForm = { ...scopeForm, sub: '', username: '' };
 			await loadTaxonomy();
+			if (role === 'board_admin' && boardId) goAdmin('boards', `/${boardId}`);
+			else if (schoolId) goAdmin('schools', `/${schoolId}`);
 			notice = 'Admin scope assigned. The Janus role grant itself is still a Janus admin step.';
 		});
 	}
@@ -1178,17 +1235,20 @@
 				board_id: Number(closureForm.board_id), school_id: Number(closureForm.school_id),
 				name: closureForm.name.trim(), kind: closureForm.kind,
 				starts_on: closureForm.starts_on, ends_on: closureForm.ends_on || closureForm.starts_on };
-			if (closureForm.id) await put(`/api/admin/closures/${closureForm.id}`, body);
-			else await post('/api/admin/closures', body);
+			let id = closureForm.id;
+			if (id) await put(`/api/admin/closures/${id}`, body);
+			else id = (await post('/api/admin/closures', body)).id ?? 0;
 			resetClosureForm();
 			await loadClosures(); await loadCalendar();
 			notice = 'Closure saved — days-left updated.';
+			goAdmin('holidays', id ? `/${id}` : '');
 		});
 	}
 	async function deleteClosure(id: number) {
 		await guard(async () => {
 			await api(`/api/admin/closures/${id}`, { method: 'DELETE' });
 			await loadClosures(); await loadCalendar(); notice = 'Closure deleted.';
+			goAdmin('holidays');
 		});
 	}
 	function personName(sub: string): string {
@@ -1229,6 +1289,80 @@
 			&& (assignShowAll || ((r.skill.grade ?? 1) >= assignMinGrade
 				&& (r.skill.grade ?? 1) <= assignMaxGrade)));
 	}
+	// Admin level navigation. The hash is the address
+	// (#board-admin/schools/3/edit); goAdmin applies the level
+	// in-page and pushState's the hash, so back button fires
+	// hashchange -> loadAdmin -> syncAdminFromHash.
+	function adminPrefix(): string {
+		return adminSurface === 'board' ? 'board-admin'
+			: adminSurface === 'school' ? 'school-admin' : 'settings';
+	}
+	function adminHash(tab: string, suffix = ''): string {
+		return `#${adminPrefix()}/${tab}${suffix}`;
+	}
+	function applyAdminRoute(tab: string, rest: string[]) {
+		settingsTab = tab;
+		adminLevel = 'list';
+		const id = Number(rest[0]);
+		if (rest[0] === 'new') {
+			adminLevel = tab === 'boards' ? 'board-new'
+				: tab === 'schools' ? 'school-new'
+				: tab === 'holidays' ? 'closure-new'
+				: tab === 'school-years' ? 'year-new' : 'list';
+			if (adminLevel === 'board-new') boardForm = blankBoard();
+			if (adminLevel === 'school-new' && !schoolForm.name)
+				schoolForm = blankSchool(selectedBoardId
+					|| boards.find((b: any) => b.can_admin)?.id || 0);
+			if (adminLevel === 'closure-new') resetClosureForm();
+			if (adminLevel === 'year-new')
+				yearForm = { id: 0, label: '', starts_on: '', ends_on: '' };
+		} else if (id) {
+			if (tab === 'boards') {
+				detailBoardId = id;
+				adminLevel = rest[1] === 'edit' ? 'board-edit'
+					: rest[1] === 'scope' ? 'scope' : 'board';
+				if (adminLevel === 'board-edit' && detailBoard)
+					boardForm = { ...detailBoard };
+				if (adminLevel === 'scope')
+					scopeForm = { ...scopeForm, role: 'board_admin', board_id: id };
+			} else if (tab === 'schools') {
+				detailSchoolId = id;
+				adminLevel = rest[1] === 'edit' ? 'school-edit'
+					: rest[1] === 'hire' ? 'hire'
+					: rest[1] === 'scope' ? 'scope' : 'school';
+				if (adminLevel === 'school-edit' && detailSchool)
+					schoolForm = { ...detailSchool };
+				if (adminLevel === 'hire') hireForm = { ...hireForm, school_id: id };
+				if (adminLevel === 'scope')
+					scopeForm = { ...scopeForm, role: 'school_admin', school_id: id };
+			} else if (tab === 'holidays') {
+				detailClosureId = id;
+				adminLevel = rest[1] === 'edit' ? 'closure-edit' : 'closure';
+				if (adminLevel === 'closure-edit' && detailClosure)
+					closureForm = { ...detailClosure, school_year_id: closureYearId };
+			} else if (tab === 'school-years') {
+				detailYearId = id;
+				adminLevel = rest[1] === 'edit' ? 'year-edit' : 'year';
+				if (adminLevel === 'year-edit' && detailYear)
+					yearForm = { ...detailYear };
+			} else if (tab === 'profiles') {
+				detailProfileId = id;
+				adminLevel = 'profile';
+			}
+		}
+	}
+	function goAdmin(tab: string, suffix = '') {
+		const rest = suffix.replace(/^\//, '').split('/').filter(Boolean);
+		applyAdminRoute(tab, rest);
+		history.pushState(null, '', adminHash(tab, suffix));
+		if (tab === 'database') refreshBackendStatus();
+		if (tab === 'holidays' && adminLevel === 'list') loadClosures();
+	}
+	function syncAdminFromHash() {
+		const parts = location.hash.replace(/^#/, '').split('/').filter(Boolean);
+		// parts: prefix tab [id|new [edit|hire|scope]]
+		if (parts[1]) applyAdminRoute(parts[1], parts.slice(2));
+	}
 	async function loadAdmin(surface: 'settings' | 'board' | 'school', tab: string) {
 		adminSurface = surface;
 		settingsTab = tab;
@@ -1248,27 +1382,22 @@
 			await loadInvites();
 			if (!closureForm.id) resetClosureForm();
 			view = 'settings';
-			const prefix = surface === 'board' ? 'board-admin'
-				: surface === 'school' ? 'school-admin' : 'settings';
-			if (!location.hash.startsWith(`#${prefix}`))
+			const prefix = adminPrefix();
+			if (location.hash.startsWith(`#${prefix}/`)) syncAdminFromHash();
+			else {
+				adminLevel = 'list';
 				history.replaceState(null, '', `#${prefix}/${tab}`);
-			if (tab === 'database') await refreshBackendStatus();
+			}
+			if (settingsTab === 'database') await refreshBackendStatus();
 		});
 	}
 	async function openSettingsTab(tab: string) {
-		settingsTab = tab;
-		// Hash deep-link, without a page reload; the hashchange
-		// listener above lands on the same tab, so this is safe.
-		const prefix = adminSurface === 'board' ? 'board-admin'
-			: adminSurface === 'school' ? 'school-admin' : 'settings';
-		location.hash = `${prefix}/${tab}`;
-		if (tab === 'database') await refreshBackendStatus();
-		if (tab === 'holidays') { if (!closureForm.id) resetClosureForm(); await loadClosures(); }
+		goAdmin(tab);
 	}
 	function newSchoolForBoard(boardId: number) {
 		selectedBoardId = boardId;
 		schoolForm = blankSchool(boardId);
-		openSettingsTab('schools');
+		goAdmin('schools', '/new');
 	}
 	async function openAdminClassroom(id: number) {
 		location.hash = `teacher/classroom/${id}`;
@@ -1841,80 +1970,25 @@
 	<p><button onclick={loadStudent}>← Back to basecamp</button></p>
 
 {:else if view === 'parent' && parentData}
+	{@render teacherCrumbs(
+		parentLevel === 'home' ? [{ label: '👨‍👩‍👧 Parent' }]
+		: parentLevel === 'add-child' ? [
+			{ label: '👨‍👩‍👧 Parent', href: '#parent' }, { label: 'Add a child' }]
+		: parentLevel === 'reward-new' ? [
+			{ label: '👨‍👩‍👧 Parent', href: '#parent' },
+			{ label: 'Reward store' }, { label: 'New reward' }]
+		: [
+			{ label: '👨‍👩‍👧 Parent', href: '#parent' },
+			{ label: 'Reward store' },
+			{ label: detailReward?.name ?? 'Reward' },
+			...(parentLevel === 'reward-edit' ? [{ label: 'Edit' }] : [])])}
 	<h1>👨‍👩‍👧 Parent</h1>
-	<p>{@render daysLeft(parentData.calendar)}</p>
-	{#if parentData.pending_redemptions.length}
-		<div class="panel">
-			<h2>⏰ Time to pay up</h2>
-			{#each parentData.pending_redemptions as r}
-				<div class="row">
-					<span>{r.name} — {r.price} capers</span>
-					<button class="primary" onclick={() => decide(r.id, 'fulfil')}>Fulfilled ✓</button>
-					<button onclick={() => decide(r.id, 'refund')}>Refund</button>
-				</div>
-			{/each}
-		</div>
-	{/if}
-	<div class="row">
-		<label>Child
-			<select bind:value={selectedChild} onchange={loadRewards}>
-				{#each parentData.children as c}<option value={c.id}>{c.avatar} {c.display_name}</option>{/each}
-			</select>
-		</label>
-	</div>
-	{#if child}
-		<p class="muted">🪙 {child.analytics.balance} capers · 🔥 {child.analytics.streak}-day streak ·
-			{child.analytics.solid_count} skills solid · {child.analytics.sets_completed} sets ·
-			{Math.round(child.analytics.credit_minutes_total)} credited minutes</p>
-		{@render reportCard(child)}
-		<div class="grid">
-			<div class="panel">
-				<h2>Daily goals</h2>
-				<p class="muted">Default 30 minutes total. Raise toward
-					30 per subject as the habit sticks. Credit is weighted
-					frontier work — easy repeats stop counting.</p>
-				<label>Math minutes <input type="number" bind:value={goalsForm.minutes_math} /></label>
-				<label>Language minutes <input type="number" bind:value={goalsForm.minutes_language} /></label>
-				<label>Days/week <input type="number" bind:value={goalsForm.days_per_week} /></label>
-				<p><button class="primary" onclick={saveGoals}>Save goals</button></p>
-				<h3>Recommend a set</h3>
-				{@render assignPicker(child, 'parent')}
-				<h3>Reset PIN</h3>
-				<div class="row">
-					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
-					<button onclick={() => doResetPin('parent')}>Reset</button>
-				</div>
-			</div>
-			<div class="panel">
-				<h2>Reward store</h2>
-				<table>
-					<thead><tr><th>Reward</th><th>Price</th><th>≈ days of plans</th><th></th></tr></thead>
-					<tbody>
-						{#each rewards as r}
-							<tr class="clickable" onclick={() => (rewardForm = { ...r })}>
-								<td>{r.name}{#if !r.active} (off){/if}</td>
-								<td>{r.price} 🪙</td><td>{r.days_of_plans}</td>
-								<td><button onclick={(e) => { e.stopPropagation(); deleteReward(r.id); }}>Off</button></td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-				<h3>{rewardForm.id ? 'Edit' : 'New'} reward</h3>
-				<label>Name <input bind:value={rewardForm.name} /></label>
-				<label>Price (capers) <input type="number" bind:value={rewardForm.price} /></label>
-				<label>Stock (-1 = unlimited) <input type="number" bind:value={rewardForm.stock} /></label>
-				<label>Cooldown days <input type="number" bind:value={rewardForm.cooldown_days} /></label>
-				<p class="row">
-					<button class="primary" onclick={saveReward}>Save reward</button>
-					{#if rewardForm.id}
-						<button onclick={() => (rewardForm = { id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 })}>Cancel</button>
-					{/if}
-				</p>
-			</div>
-		</div>
-	{/if}
+	{#if parentLevel === 'add-child'}
 	<div class="panel">
-		<h2>Add a child</h2>
+		<div class="row" style="justify-content:space-between;align-items:center">
+			<h2>Add a child</h2>
+			<button onclick={() => (parentLevel = 'home')}>Cancel</button>
+		</div>
 		<h3 class="form-section">Student details</h3>
 		<div class="edit-form">
 			<label>Display name <input bind:value={newStudent.display_name} /></label>
@@ -1968,11 +2042,122 @@
 			</div>
 		{/if}
 	</div>
+	{:else if parentLevel === 'reward' && detailReward}
+		<div class="panel">
+			<div class="row" style="justify-content:space-between;align-items:center">
+				<h2>{detailReward.name}{#if !detailReward.active} (off){/if}</h2>
+				<div class="row">
+					<button class="primary" onclick={() => {
+						rewardForm = { ...detailReward }; parentLevel = 'reward-edit';
+					}}>Edit reward</button>
+					<button onclick={() => deleteReward(detailReward.id)}>Off</button>
+				</div>
+			</div>
+			<table><tbody>
+				<tr><th>Name</th><td>{detailReward.name}</td></tr>
+				<tr><th>Price</th><td>{detailReward.price} 🪙</td></tr>
+				<tr><th>≈ days of plans</th><td>{detailReward.days_of_plans}</td></tr>
+				<tr><th>Stock</th><td>{detailReward.stock === -1 ? 'unlimited' : detailReward.stock}</td></tr>
+				<tr><th>Cooldown days</th><td>{detailReward.cooldown_days}</td></tr>
+				<tr><th>Active</th><td>{detailReward.active ? 'yes' : 'no (off)'}</td></tr>
+			</tbody></table>
+			<p><button onclick={() => (parentLevel = 'home')}>← Reward store</button></p>
+		</div>
+	{:else if parentLevel === 'reward-new' || parentLevel === 'reward-edit'}
+		<div class="panel">
+			<h2>{parentLevel === 'reward-new' ? 'New' : 'Edit'} reward</h2>
+			<div class="edit-form">
+				<label>Name <input bind:value={rewardForm.name} /></label>
+				<label>Price (capers) <input type="number" bind:value={rewardForm.price} /></label>
+				<label>Stock (-1 = unlimited) <input type="number" bind:value={rewardForm.stock} /></label>
+				<label>Cooldown days <input type="number" bind:value={rewardForm.cooldown_days} /></label>
+			</div>
+			<div class="row">
+				<button class="primary" onclick={saveReward}>Save reward</button>
+				<button onclick={() => (parentLevel = parentLevel === 'reward-edit' ? 'reward' : 'home')}>Cancel</button>
+			</div>
+		</div>
+	{:else}
+	<p>{@render daysLeft(parentData.calendar)}</p>
+	{#if parentData.pending_redemptions.length}
+		<div class="panel">
+			<h2>⏰ Time to pay up</h2>
+			{#each parentData.pending_redemptions as r}
+				<div class="row">
+					<span>{r.name} — {r.price} capers</span>
+					<button class="primary" onclick={() => decide(r.id, 'fulfil')}>Fulfilled ✓</button>
+					<button onclick={() => decide(r.id, 'refund')}>Refund</button>
+				</div>
+			{/each}
+		</div>
+	{/if}
+	<div class="row">
+		<button class="primary" onclick={() => (parentLevel = 'add-child')}>Add a child</button>
+		<label>Child
+			<select bind:value={selectedChild} onchange={loadRewards}>
+				{#each parentData.children as c}<option value={c.id}>{c.avatar} {c.display_name}</option>{/each}
+			</select>
+		</label>
+	</div>
+	{#if child}
+		<p class="muted">🪙 {child.analytics.balance} capers · 🔥 {child.analytics.streak}-day streak ·
+			{child.analytics.solid_count} skills solid · {child.analytics.sets_completed} sets ·
+			{Math.round(child.analytics.credit_minutes_total)} credited minutes</p>
+		{@render reportCard(child)}
+		<div class="grid">
+			<div class="panel">
+				<h2>Daily goals</h2>
+				<p class="muted">Default 30 minutes total. Raise toward
+					30 per subject as the habit sticks. Credit is weighted
+					frontier work — easy repeats stop counting.</p>
+				<label>Math minutes <input type="number" bind:value={goalsForm.minutes_math} /></label>
+				<label>Language minutes <input type="number" bind:value={goalsForm.minutes_language} /></label>
+				<label>Days/week <input type="number" bind:value={goalsForm.days_per_week} /></label>
+				<p><button class="primary" onclick={saveGoals}>Save goals</button></p>
+				<h3>Recommend a set</h3>
+				{@render assignPicker(child, 'parent')}
+				<h3>Reset PIN</h3>
+				<div class="row">
+					<input placeholder="New PIN" inputmode="numeric" bind:value={resetPin} />
+					<button onclick={() => doResetPin('parent')}>Reset</button>
+				</div>
+			</div>
+			<div class="panel">
+				<div class="row" style="justify-content:space-between;align-items:center">
+					<h2>Reward store</h2>
+					<button class="primary" onclick={() => {
+						rewardForm = { id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 };
+						parentLevel = 'reward-new';
+					}}>New reward</button>
+				</div>
+				<table>
+					<thead><tr><th>Reward</th><th>Price</th><th>≈ days of plans</th><th></th></tr></thead>
+					<tbody>
+						{#each rewards as r}
+							<tr class="clickable" onclick={() => { detailRewardId = r.id; parentLevel = 'reward'; }}>
+								<td>{r.name}{#if !r.active} (off){/if}</td>
+								<td>{r.price} 🪙</td><td>{r.days_of_plans}</td>
+								<td><button onclick={(e) => { e.stopPropagation(); deleteReward(r.id); }}>Off</button></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		</div>
+	{/if}
+	{/if}
 	{@render invitesPanel()}
 
 {:else if view === 'teacher' && teacherData}
 	{@render teacherCrumbs(
 		teacherLevel === 'list' ? [{ label: '🍎 Teacher' }]
+		: teacherLevel === 'new-classroom' ? [
+			{ label: '🍎 Teacher', href: '#teacher' },
+			{ label: 'New classroom' }]
+		: teacherLevel === 'edit-classroom' ? [
+			{ label: '🍎 Teacher', href: '#teacher' },
+			{ label: classroom?.name ?? 'Classroom', href: classroomHash() },
+			{ label: 'Edit' }]
 		: teacherLevel === 'classroom' ? [
 			{ label: '🍎 Teacher', href: '#teacher' },
 			{ label: classroom?.name ?? 'Classroom' }]
@@ -1995,7 +2180,10 @@
 			<span class="chip">🏫 {sc.name} · {sc.board_name}{#if sc.is_primary} (primary){/if}</span>
 		{/each}</p>
 		<div class="panel">
-			<h2>Classrooms</h2>
+			<div class="row" style="justify-content:space-between;align-items:center">
+				<h2>Classrooms</h2>
+				<button class="primary" onclick={() => goTeacher('#teacher/new-classroom')}>New classroom</button>
+			</div>
 			<div class="row" role="tablist" aria-label="Classroom status">
 				<button role="tab" aria-selected={classroomTab === 'current'}
 					class:primary={classroomTab === 'current'}
@@ -2017,7 +2205,7 @@
 					(!classroomYearFilter || c.school_year_id === classroomYearFilter)).length === 0}
 				<p class="muted">{classroomTab === 'previous'
 					? 'No previous (closed) classes here.'
-					: 'No current classrooms yet — create the first one below.'}</p>
+					: 'No current classrooms yet — create the first one.'}</p>
 			{:else}
 				<table>
 					<thead><tr><th>Classroom</th><th>School</th><th>Board</th><th>School year</th><th>Room</th><th>Students</th><th>Status</th></tr></thead>
@@ -2039,66 +2227,53 @@
 					</tbody>
 				</table>
 			{/if}
-			<div class="row">
-				<input placeholder="New classroom name" bind:value={newClassroomName}
-					onkeydown={(e) => e.key === 'Enter' && createClassroom()} />
-				<select bind:value={newClassroomYear} aria-label="School year">
-					{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
-				</select>
-				<select bind:value={newClassroomSchool} aria-label="School">
-					{#each mySchools as sc}<option value={sc.id}>{sc.name} · {sc.board_name}</option>{/each}
-				</select>
-				<button class="primary" onclick={createClassroom}>New classroom</button>
-			</div>
 		</div>
 		{@render invitesPanel()}
 
-	{:else if teacherLevel === 'classroom' && classroom}
-		<h1>{classroom.name}</h1>
+	{:else if teacherLevel === 'new-classroom'}
+		<h1>New classroom</h1>
 		<div class="panel">
-			<h2>Classroom
-				<span class="chip {classroom.status === 'closed' ? 'shaky' : 'solid'}">
-					{classroom.status === 'closed' ? 'closed (complete)' : 'active'}</span>
-				{#if classroom.school_year_label}<span class="chip">{classroom.school_year_label}</span>{/if}
-				{#if classroom.board_name}<span class="chip">{classroom.board_name} → {classroom.school_name} → {classroom.name}</span>{/if}
-			</h2>
-			{#if classroom.status === 'closed'}
-				<p class="muted">This classroom is closed — read-only history.
-					Student ledgers and coverage stay; reopen to make changes.</p>
-			{/if}
 			<div class="edit-form">
-				<label>Name <input bind:value={classroomForm.name} /></label>
+				<label>Name <input bind:value={newClassroomName}
+					onkeydown={(e) => e.key === 'Enter' && createClassroom()} /></label>
 				<label>School year
-					<select bind:value={classroomForm.school_year_id}>
+					<select bind:value={newClassroomYear}>
 						{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
 					</select>
 				</label>
 				<label>School
-					<select bind:value={classroomForm.school_id}>
+					<select bind:value={newClassroomSchool}>
 						{#each mySchools as sc}<option value={sc.id}>{sc.name} · {sc.board_name}</option>{/each}
-						{#if classroom.school_id && !mySchools.some((x: any) => x.id === classroom.school_id)}
-							<option value={classroom.school_id}>{classroom.school_name} · {classroom.board_name}</option>
-						{/if}
 					</select>
 				</label>
-				<label>Floor <input bind:value={classroomForm.floor} placeholder="e.g. 2" /></label>
-				<label>Room number <input bind:value={classroomForm.room_number} placeholder="e.g. 214" /></label>
-				<label class="wide">Description
-					<textarea rows="2" bind:value={classroomForm.description}
-						placeholder="What is this classroom?"></textarea></label>
-				<label class="wide">Google Classroom link
-					<input bind:value={classroomForm.google_classroom_url} type="url"
-						placeholder="https://classroom.google.com/…" /></label>
 			</div>
-			{#if classroom.google_classroom_url}
-				<p><a href={classroom.google_classroom_url} target="_blank" rel="noopener noreferrer">
-					Open in Google Classroom ↗</a></p>
-			{/if}
+			<div class="row">
+				<button class="primary" onclick={createClassroom}>Create classroom</button>
+				<button onclick={() => goTeacher('#teacher')}>Cancel</button>
+			</div>
+		</div>
+
+	{:else if teacherLevel === 'edit-classroom' && classroom}
+		<h1>Edit {classroom.name}</h1>
+		<div class="panel">
+			<table><tbody>
+				<tr><th>Name</th><td>{classroom.name}</td></tr>
+				<tr><th>School year</th><td>{classroom.school_year_label || '—'}</td></tr>
+				<tr><th>School</th><td>{classroom.school_name || '—'}</td></tr>
+				<tr><th>School board</th><td>{classroom.board_name || '—'}</td></tr>
+				<tr><th>Floor</th><td>{classroom.floor || '—'}</td></tr>
+				<tr><th>Room number</th><td>{classroom.room_number || '—'}</td></tr>
+				<tr><th>Description</th><td>{classroom.description || '—'}</td></tr>
+				<tr><th>Google Classroom</th><td>{#if classroom.google_classroom_url}
+					<a href={classroom.google_classroom_url} target="_blank" rel="noopener noreferrer">Open in Google Classroom ↗</a>
+					{:else}—{/if}</td></tr>
+				<tr><th>Status</th><td>{classroom.status === 'closed' ? 'closed (complete)' : 'active'}</td></tr>
+			</tbody></table>
 			<div class="row">
 				{#if classroom.status === 'closed'}
 					<button class="primary" onclick={() => setClassroomStatus('active')}>Reopen classroom</button>
 				{:else}
-					<button class="primary" onclick={saveClassroom}>Save classroom</button>
+					<button class="primary" onclick={() => goTeacher(`${classroomHash()}/edit`)}>Edit classroom</button>
 					<button onclick={() => setClassroomStatus('closed')}>Mark complete (close)</button>
 				{/if}
 				<button onclick={deleteClassroom}>Delete classroom</button>
@@ -2132,18 +2307,6 @@
 				</table>
 			{:else}
 				<p class="muted">No students in this classroom yet.</p>
-			{/if}
-			{#if addableRosterStudents.length}
-				<h3>Add an existing roster student</h3>
-				<div class="row">
-					<select bind:value={rosterAddId} aria-label="Roster student to add">
-						<option value={0}>Pick a student…</option>
-						{#each addableRosterStudents as c}
-							<option value={c.id}>{c.avatar} {c.display_name}</option>
-						{/each}
-					</select>
-					<button onclick={addExistingToClassroom}>Add to classroom</button>
-				</div>
 			{/if}
 		</div>
 
@@ -2262,6 +2425,19 @@
 						{/if}
 					{:else}
 						<h2>Add a student to {classroom.name}</h2>
+						{#if addableRosterStudents.length}
+							<h3>Add an existing roster student</h3>
+							<div class="row">
+								<select bind:value={rosterAddId} aria-label="Roster student to add">
+									<option value={0}>Pick a student…</option>
+									{#each addableRosterStudents as c}
+										<option value={c.id}>{c.avatar} {c.display_name}</option>
+									{/each}
+								</select>
+								<button onclick={addExistingToClassroom}>Add to classroom</button>
+							</div>
+							<h3 class="form-section form-divider">Or add a new student</h3>
+						{/if}
 						<h3 class="form-section">Student details</h3>
 						<div class="edit-form">
 							<label>Display name <input bind:value={classStudentForm.display_name} /></label>
@@ -2440,70 +2616,142 @@
 	{/if}
 
 {:else if view === 'content'}
+	{@render teacherCrumbs(
+		contentLevel === 'list' ? [{ label: '✏️ Content' }]
+		: contentLevel === 'word-new' ? [
+			{ label: '✏️ Content', href: '#content' }, { label: 'Words' }, { label: 'New word' }]
+		: [
+			{ label: '✏️ Content', href: '#content' },
+			{ label: 'Skills' },
+			{ label: detailSkill?.name ?? detailSkillSlug },
+			...(contentLevel === 'skill-edit' ? [{ label: 'Edit' }] : [])])}
 	<h1>✏️ Content admin</h1>
-	<p class="muted">Skills and words. Edits land in the user layer;
-		seed files stay untouched. Reload re-merges seed + overlay files.</p>
-	<div class="row">
-		<button onclick={async () => { await guard(async () => {
-			const r = await post('/api/content/reload', {});
-			notice = `Reloaded ${r.skills} skills, ${r.words} words.`;
-			await loadContent();
-		}); }}>Reload from files</button>
-		<a class="btn" href="/api/content/export">Export overlay CSV</a>
-	</div>
-	<table>
-		<thead><tr><th>Skill</th><th>Subject</th><th>Grade</th><th>Template</th><th>Prereqs</th></tr></thead>
-		<tbody>
-			{#each contentSkills as s}
-				<tr class="clickable" onclick={() => (editSkill = { ...s })}>
-					<td>{s.name}</td><td>{s.subject}</td><td>{s.grade}</td>
-					<td>{s.template}</td><td>{s.prereqs.join(', ')}</td>
-				</tr>
-			{/each}
-		</tbody>
-	</table>
-	{#if editSkill}
+	{#if contentLevel === 'skill' && detailSkill}
+		<div class="panel">
+			<div class="row" style="justify-content:space-between;align-items:center">
+				<h2>{detailSkill.name}</h2>
+				<button class="primary" onclick={() => {
+					editSkill = { ...detailSkill }; contentLevel = 'skill-edit';
+				}}>Edit skill</button>
+			</div>
+			<table><tbody>
+				<tr><th>Name</th><td>{detailSkill.name}</td></tr>
+				<tr><th>Slug</th><td><code>{detailSkill.slug}</code></td></tr>
+				<tr><th>Subject</th><td>{detailSkill.subject}</td></tr>
+				<tr><th>Grade</th><td>{detailSkill.grade}</td></tr>
+				<tr><th>Template</th><td>{detailSkill.template}</td></tr>
+				<tr><th>Prereqs</th><td>{detailSkill.prereqs.join(', ') || '—'}</td></tr>
+				<tr><th>Params</th><td><code>{JSON.stringify(detailSkill.params)}</code></td></tr>
+			</tbody></table>
+			<p><button onclick={() => (contentLevel = 'list')}>← All skills</button></p>
+		</div>
+	{:else if contentLevel === 'skill-edit' && editSkill}
 		<div class="panel">
 			<h2>Edit {editSkill.slug}</h2>
-			<label>Name <input bind:value={editSkill.name} /></label>
-			<label>Template
-				<select bind:value={editSkill.template}>
-					{#each ['choice', 'entry-number', 'entry-word', 'match', 'number-line'] as t}
-						<option value={t}>{t}</option>
-					{/each}
-				</select>
-			</label>
-			<label>Params (JSON)
-				<textarea rows="3" value={JSON.stringify(editSkill.params)}
-					onchange={(e) => { try { editSkill.params = JSON.parse(e.currentTarget.value); } catch { error = 'params is not valid JSON'; } }}></textarea>
-			</label>
-			<p class="row">
+			<div class="edit-form">
+				<label>Name <input bind:value={editSkill.name} /></label>
+				<label>Template
+					<select bind:value={editSkill.template}>
+						{#each ['choice', 'entry-number', 'entry-word', 'match', 'number-line'] as t}
+							<option value={t}>{t}</option>
+						{/each}
+					</select>
+				</label>
+				<label class="wide">Params (JSON)
+					<textarea rows="3" value={JSON.stringify(editSkill.params)}
+						onchange={(e) => { try { editSkill.params = JSON.parse(e.currentTarget.value); } catch { error = 'params is not valid JSON'; } }}></textarea>
+				</label>
+			</div>
+			<div class="row">
 				<button class="primary" onclick={saveSkill}>Save</button>
-				<button onclick={() => (editSkill = null)}>Cancel</button>
-			</p>
+				<button onclick={() => { editSkill = null; contentLevel = 'skill'; }}>Cancel</button>
+			</div>
 		</div>
+	{:else if contentLevel === 'word-new'}
+		<div class="panel">
+			<h2>New word</h2>
+			<div class="edit-form">
+				<label>Word <input bind:value={newWord.word} /></label>
+				<label>Level <input type="number" bind:value={newWord.level} /></label>
+			</div>
+			<div class="row">
+				<button class="primary" onclick={async () => { await guard(async () => {
+					await post('/api/content/words', newWord);
+					newWord.word = '';
+					await loadContent();
+					contentLevel = 'list';
+					notice = 'Word added to the user layer.';
+				}); }}>Add word</button>
+				<button onclick={() => (contentLevel = 'list')}>Cancel</button>
+			</div>
+		</div>
+	{:else}
+		<p class="muted">Skills and words. Edits land in the user layer;
+			seed files stay untouched. Reload re-merges seed + overlay files.</p>
+		<div class="row">
+			<button onclick={async () => { await guard(async () => {
+				const r = await post('/api/content/reload', {});
+				notice = `Reloaded ${r.skills} skills, ${r.words} words.`;
+				await loadContent();
+			}); }}>Reload from files</button>
+			<a class="btn" href="/api/content/export">Export overlay CSV</a>
+		</div>
+		<h2>Skills</h2>
+		<table>
+			<thead><tr><th>Skill</th><th>Subject</th><th>Grade</th><th>Template</th><th>Prereqs</th></tr></thead>
+			<tbody>
+				{#each contentSkills as s}
+					<tr class="clickable" onclick={() => { detailSkillSlug = s.slug; contentLevel = 'skill'; }}>
+						<td>{s.name}</td><td>{s.subject}</td><td>{s.grade}</td>
+						<td>{s.template}</td><td>{s.prereqs.join(', ')}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+		<div class="row" style="justify-content:space-between;align-items:center">
+			<h2>Words ({contentWords.length})</h2>
+			<button class="primary" onclick={() => (contentLevel = 'word-new')}>New word</button>
+		</div>
+		<p class="muted">{contentWords.slice(0, 60).map((w) => w.word).join(', ')}…</p>
 	{/if}
-	<h2>Words ({contentWords.length})</h2>
-	<div class="row">
-		<input placeholder="word" bind:value={newWord.word} />
-		<input type="number" bind:value={newWord.level} style="width:5rem" />
-		<button onclick={async () => { await guard(async () => {
-			await post('/api/content/words', newWord);
-			newWord.word = '';
-			await loadContent();
-		}); }}>Add word</button>
-	</div>
-	<p class="muted">{contentWords.slice(0, 60).map((w) => w.word).join(', ')}…</p>
 
 {:else if view === 'settings' && adminData}
-	{@render teacherCrumbs([{ label: adminSurface === 'board' ? '🏛️ Board admin'
-		: adminSurface === 'school' ? '🏫 School admin' : '🛠️ Settings' },
+	{@render teacherCrumbs([
+		{ label: adminSurface === 'board' ? '🏛️ Board admin'
+			: adminSurface === 'school' ? '🏫 School admin' : '🛠️ Settings' },
 		{ label: settingsTab === 'boards' ? 'School boards'
 			: settingsTab === 'schools' ? (adminSurface === 'school' ? 'My school & teachers' : 'Schools')
 			: settingsTab === 'classrooms' ? 'Classrooms'
 			: settingsTab === 'holidays' ? 'School holidays'
 			: settingsTab === 'school-years' ? 'School years'
-			: settingsTab === 'database' ? 'Database backend' : 'Profiles' }])}
+			: settingsTab === 'database' ? 'Database backend' : 'Profiles',
+		  ...(adminLevel !== 'list' ? { href: adminHash(settingsTab) } : {}) },
+		...(adminLevel === 'board' || adminLevel === 'board-edit'
+			|| (adminLevel === 'scope' && settingsTab === 'boards')
+			? [{ label: detailBoard?.name ?? 'Board',
+				...(adminLevel !== 'board' ? { href: adminHash('boards', `/${detailBoardId}`) } : {}) }]
+			: []),
+		...(adminLevel === 'school' || adminLevel === 'school-edit'
+			|| adminLevel === 'hire'
+			|| (adminLevel === 'scope' && settingsTab === 'schools')
+			? [{ label: detailSchool?.name ?? 'School',
+				...(adminLevel !== 'school' ? { href: adminHash('schools', `/${detailSchoolId}`) } : {}) }]
+			: []),
+		...(adminLevel === 'closure' || adminLevel === 'closure-edit'
+			? [{ label: detailClosure?.name ?? 'Closure',
+				...(adminLevel !== 'closure' ? { href: adminHash('holidays', `/${detailClosureId}`) } : {}) }]
+			: []),
+		...(adminLevel === 'year' || adminLevel === 'year-edit'
+			? [{ label: detailYear?.label ?? 'School year',
+				...(adminLevel !== 'year' ? { href: adminHash('school-years', `/${detailYearId}`) } : {}) }]
+			: []),
+		...(adminLevel === 'profile'
+			? [{ label: detailProfile?.display_name ?? 'Profile' }] : []),
+		...(adminLevel.endsWith('-edit') ? [{ label: 'Edit' }]
+			: adminLevel.endsWith('-new') ? [{ label: 'New' }]
+			: adminLevel === 'hire' ? [{ label: 'Hire teacher' }]
+			: adminLevel === 'scope' ? [{ label: 'Admin scope' }] : [])
+	])}
 	<h1>{adminSurface === 'board' ? '🏛️ Board admin'
 		: adminSurface === 'school' ? '🏫 School admin' : '🛠️ Settings'}</h1>
 	<p class="muted">{adminSurface === 'board'
@@ -2561,53 +2809,41 @@
 		<div class="settings-content">
 			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-profiles"
 				hidden={settingsTab !== 'profiles'}>
-				<h2>Profiles</h2>
-				<table>
-					<thead><tr><th>Profile</th><th>Kind</th><th>Janus sub</th><th>Enabled</th><th></th></tr></thead>
-					<tbody>
-						{#each adminData.profiles as p}
-							<tr>
-								<td>{p.display_name}</td><td>{p.kind}</td><td>{p.janus_sub}</td>
-								<td>{p.enabled ? 'yes' : 'no'}</td>
-								<td><button onclick={async () => { await guard(async () => {
-									await post(`/api/admin/profiles/${p.id}`, { enabled: !p.enabled });
-									adminData = await api('/api/admin/profiles');
-								}); }}>{p.enabled ? 'Disable' : 'Enable'}</button></td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
+				{#if adminLevel === 'profile' && detailProfile}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailProfile.display_name}</h2>
+						<button class="primary" onclick={async () => { await guard(async () => {
+							await post(`/api/admin/profiles/${detailProfile.id}`, { enabled: !detailProfile.enabled });
+							adminData = await api('/api/admin/profiles');
+						}); }}>{detailProfile.enabled ? 'Disable' : 'Enable'}</button>
+					</div>
+					<table><tbody>
+						<tr><th>Display name</th><td>{detailProfile.display_name}</td></tr>
+						<tr><th>Kind</th><td>{detailProfile.kind}</td></tr>
+						<tr><th>Janus sub</th><td>{detailProfile.janus_sub}</td></tr>
+						<tr><th>Enabled</th><td>{detailProfile.enabled ? 'yes' : 'no'}</td></tr>
+					</tbody></table>
+					<p><button onclick={() => goAdmin('profiles')}>← All profiles</button></p>
+				{:else}
+					<h2>Profiles</h2>
+					<table>
+						<thead><tr><th>Profile</th><th>Kind</th><th>Janus sub</th><th>Enabled</th></tr></thead>
+						<tbody>
+							{#each adminData.profiles as p}
+								<tr class="clickable" onclick={() => goAdmin('profiles', `/${p.id}`)}>
+									<td>{p.display_name}</td><td>{p.kind}</td><td>{p.janus_sub}</td>
+									<td>{p.enabled ? 'yes' : 'no'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
 			</div>
 
 			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-boards"
 				hidden={settingsTab !== 'boards'}>
-				<h2>School boards</h2>
-				<p class="muted">Board → school → classroom. Click a board to see its schools, or New school to create one in that board.</p>
-				<table>
-					<thead><tr><th>Board</th><th>Slug</th><th>Schools</th><th>Contact</th><th></th></tr></thead>
-					<tbody>
-						{#each boards as b}
-							<tr class="clickable" onclick={() => { selectedBoardId = b.id; openSettingsTab('schools'); }}>
-								<td>{b.name}{#if b.description}<div class="muted">{b.description}</div>{/if}</td>
-								<td><code>{b.slug || '—'}</code></td><td>{b.school_count}</td>
-								<td>{#if b.email}<div>{b.email}</div>{/if}{#if b.phone}<div>{b.phone}</div>{/if}
-									{#if b.website}<div><a href={b.website} target="_blank" rel="noopener">{b.website.replace(/^https?:\/\//, '')}</a></div>{/if}
-									{#if !b.email && !b.phone && !b.website}—{/if}</td>
-								<td>
-									{#if b.can_admin}
-										<button onclick={(e) => { e.stopPropagation(); boardForm = { ...b }; }}>Edit board</button>
-									<button class="primary" onclick={(e) => { e.stopPropagation(); newSchoolForBoard(b.id); }}>New school</button>
-									{/if}
-									{#if hasRole('site_admin')}
-										<button onclick={(e) => { e.stopPropagation(); deleteBoard(b.id); }}>Delete</button>
-									{/if}
-								</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-				{#if hasRole('site_admin') || boardForm.id}
-					<h3>{boardForm.id ? 'Edit' : 'New'} school board</h3>
+				{#if adminLevel === 'board-new' || adminLevel === 'board-edit'}
+					<h2>{adminLevel === 'board-new' ? 'New' : 'Edit'} school board</h2>
 					<div class="edit-form">
 						<label>Name <input bind:value={boardForm.name} /></label>
 						<label>Slug <input bind:value={boardForm.slug} placeholder="blank = from name" /></label>
@@ -2620,151 +2856,14 @@
 					</div>
 					<div class="row">
 						<button class="primary" onclick={saveBoard}>Save board</button>
-						{#if boardForm.id}<button onclick={() => (boardForm = blankBoard())}>Cancel edit</button>{/if}
+						<button onclick={() => goAdmin('boards',
+							adminLevel === 'board-edit' ? `/${detailBoardId}` : '')}>Cancel</button>
 					</div>
-				{/if}
-				{#if hasRole('site_admin')}
-					<h3>Board admins</h3>
-					<table><tbody>
-						{#each taxonomyPeople.board_admins as a}
-							<tr><td>{personName(a.sub)}</td><td>{boardName(a.board_id)}</td>
-								<td><button onclick={() => removeScope('board_admin', a.sub, a.board_id)}>Remove</button></td></tr>
-						{/each}
-					</tbody></table>
-				{/if}
-			</div>
-
-			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-schools"
-				hidden={settingsTab !== 'schools'}>
-				<h2>{adminSurface === 'school' ? 'My school & teachers' : 'Schools'}{#if selectedBoardId} <span class="muted">· {boardName(selectedBoardId)}</span>{/if}</h2>
-				{#if boards.some((b: any) => b.can_admin)}
-					<p><button class="primary" onclick={() => newSchoolForBoard(selectedBoardId || boards.find((b: any) => b.can_admin)?.id || 0)}>New school</button></p>
-				{/if}
-				{#if selectedBoardId}
-					<p class="muted"><button onclick={() => (selectedBoardId = 0)}>← All boards</button></p>
-				{/if}
-				<table>
-					<thead><tr><th>School</th><th>Slug</th><th>Board</th><th>City</th><th>Contact</th><th>Classrooms</th><th>Teachers</th><th></th></tr></thead>
-					<tbody>
-						{#each schools.filter((s: any) => !selectedBoardId || s.board_id === selectedBoardId) as s}
-							<tr class="clickable" onclick={() => { if (s.can_admin) schoolForm = { ...s }; }}>
-								<td>{s.name}{#if s.description}<div class="muted">{s.description}</div>{/if}</td>
-								<td><code>{s.slug || '—'}</code></td><td>{s.board_name}</td><td>{s.city || '—'}</td>
-								<td>{#if s.email}<div>{s.email}</div>{/if}{#if s.phone}<div>{s.phone}</div>{/if}
-									{#if s.website}<div><a href={s.website} target="_blank" rel="noopener">{s.website.replace(/^https?:\/\//, '')}</a></div>{/if}
-									{#if !s.email && !s.phone && !s.website}—{/if}</td>
-								<td>{s.classroom_count}</td><td>{s.teacher_count}</td>
-								<td>{#if s.can_admin}
-									<button onclick={(e) => { e.stopPropagation(); schoolForm = { ...s }; }}>Edit school</button>
-								<button onclick={(e) => { e.stopPropagation(); deleteSchool(s.id); }}>Delete</button>
-								{/if}</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-				{#if schoolForm.id || boards.some((b: any) => b.can_admin)}
-				<h3>{schoolForm.id ? 'Edit' : 'New'} school</h3>
-				<div class="edit-form">
-					<label>Board
-						<select bind:value={schoolForm.board_id}>
-							{#each boards.filter((b: any) => b.can_admin) as b}
-								<option value={b.id}>{b.name}</option>
-							{/each}
-							{#if schoolForm.board_id && !boards.some((b: any) => b.id === schoolForm.board_id && b.can_admin)}
-								<option value={schoolForm.board_id}>{boardName(schoolForm.board_id)}</option>
-							{/if}
-						</select>
-					</label>
-					<label>Name <input bind:value={schoolForm.name} /></label>
-					<label>Slug <input bind:value={schoolForm.slug} placeholder="blank = from name" /></label>
-					<label class="wide">Description <textarea rows="2" bind:value={schoolForm.description}></textarea></label>
-					<label>City <input bind:value={schoolForm.city} /></label>
-					<label>Address <input bind:value={schoolForm.address} /></label>
-					<label>Phone <input bind:value={schoolForm.phone} /></label>
-					<label>Email <input bind:value={schoolForm.email} /></label>
-					<label>Website <input bind:value={schoolForm.website} /></label>
-				</div>
-				<div class="row">
-					<button class="primary" onclick={saveSchool}>Save school</button>
-					{#if schoolForm.id}
-						<button onclick={() => (schoolForm = blankSchool(schoolForm.board_id))}>Cancel edit</button>
-					{/if}
-				</div>
-				{/if}
-
-				<h3>Teachers in schools</h3>
-				<table>
-					<thead><tr><th>Teacher</th><th>School</th><th>Primary</th><th></th></tr></thead>
-					<tbody>
-						{#each taxonomyPeople.teacher_schools as m}
-							<tr><td>{personName(m.teacher_sub)}</td><td>{schoolName(m.school_id)}</td>
-								<td>{m.is_primary ? '★' : ''}</td>
-								<td><button onclick={() => removeMembership(m.teacher_sub, m.school_id)}>Remove</button></td></tr>
-						{/each}
-					</tbody>
-				</table>
-				<h3>Hire / add a teacher</h3>
-				<p class="muted">Pick a known user to add them now, or invite by
-					Janus username/email — claiming the invite joins them to the
-					school. A Janus admin must still grant the teacher role in Janus.</p>
-				<SegmentedRadio name="hire-teacher-path" ariaLabel="How to add a teacher"
-					bind:value={hirePath}
-					options={[
-						{ value: 'known', label: 'Pick existing' },
-						{ value: 'username', label: 'Invite username' },
-						{ value: 'email', label: 'Invite email' }
-					]} />
-				<div class="edit-form">
-					<label>School
-						<select bind:value={hireForm.school_id}>
-							{#each schools.filter((x: any) => x.can_admin) as x}
-								<option value={x.id}>{x.name} · {x.board_name}</option>
-							{/each}
-						</select>
-					</label>
-					{#if hirePath === 'known'}
-						<label>Known user
-							<select bind:value={hireForm.sub}>
-								<option value="">Pick a known user…</option>
-								{#each taxonomyPeople.people as person}
-									<option value={person.sub}>{person.display_name || person.username} ({person.roles?.join(', ') || 'no roles yet'})</option>
-								{/each}
-							</select>
-						</label>
-						<label><input type="checkbox" bind:checked={hireForm.is_primary}
-							style="width:auto" /> Primary school</label>
-					{:else}
-						<label>Display name (optional)
-							<input bind:value={hireForm.display_name} /></label>
-						{#if hirePath === 'username'}
-							<label>Janus username <input bind:value={hireForm.username} /></label>
-						{:else}
-							<label>Email <input type="email" bind:value={hireForm.email} /></label>
-						{/if}
-					{/if}
-				</div>
-				<p><button class="primary" onclick={hireTeacher}>
-					{hirePath === 'known' ? 'Add teacher to school' : 'Create teacher invite link'}</button></p>
-
-				{#if hasRole('site_admin') || adminSurface === 'board'}
-					<h3>{adminSurface === 'board' && !hasRole('site_admin') ? 'School admins in your board' : 'Admin scope assignment'}</h3>
-					<p class="muted">{adminSurface === 'board' && !hasRole('site_admin')
-						? 'Appoint school admins for schools in your board.'
-						: 'Site admin assigns which board/school a board_admin / school_admin grant covers.'}
+				{:else if adminLevel === 'scope' && detailBoard}
+					<h2>Board admins — {detailBoard.name}</h2>
+					<p class="muted">Assign which board a board_admin grant covers.
 						The Janus role grant itself is still a Janus admin step.</p>
-					<table><tbody>
-						{#each taxonomyPeople.school_admins as a}
-							<tr><td>{personName(a.sub)}</td><td>school_admin · {schoolName(a.school_id)}</td>
-								<td><button onclick={() => removeScope('school_admin', a.sub, 0, a.school_id)}>Remove</button></td></tr>
-						{/each}
-					</tbody></table>
 					<div class="edit-form">
-						<label>Role
-							<select bind:value={scopeForm.role}>
-								{#if hasRole('site_admin')}<option value="board_admin">board_admin</option>{/if}
-								<option value="school_admin">school_admin</option>
-							</select>
-						</label>
 						<label>Known user
 							<select bind:value={scopeForm.sub}>
 								<option value="">Pick a known user…</option>
@@ -2775,21 +2874,281 @@
 						</label>
 						<label>…or Janus username <input bind:value={scopeForm.username}
 							placeholder="claimed at first login" /></label>
-						{#if scopeForm.role === 'board_admin'}
-							<label>Board
-								<select bind:value={scopeForm.board_id}>
-									{#each boards as b}<option value={b.id}>{b.name}</option>{/each}
-								</select>
-							</label>
-						{:else}
-							<label>School
-								<select bind:value={scopeForm.school_id}>
-									{#each schools.filter((x: any) => x.can_admin) as s}<option value={s.id}>{s.name} · {s.board_name}</option>{/each}
-								</select>
-							</label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={addScope}>Assign board admin</button>
+						<button onclick={() => goAdmin('boards', `/${detailBoardId}`)}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'board' && detailBoard}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailBoard.name}</h2>
+						<div class="row">
+							{#if detailBoard.can_admin}
+								<button class="primary"
+									onclick={() => goAdmin('boards', `/${detailBoardId}/edit`)}>Edit board</button>
+								<button onclick={() => newSchoolForBoard(detailBoardId)}>New school</button>
+							{/if}
+							{#if hasRole('site_admin')}
+								<button onclick={() => goAdmin('boards', `/${detailBoardId}/scope`)}>Assign board admin</button>
+								<button onclick={() => deleteBoard(detailBoardId)}>Delete</button>
+							{/if}
+						</div>
+					</div>
+					<table><tbody>
+						<tr><th>Name</th><td>{detailBoard.name}</td></tr>
+						<tr><th>Slug</th><td><code>{detailBoard.slug || '—'}</code></td></tr>
+						<tr><th>Description</th><td>{detailBoard.description || '—'}</td></tr>
+						<tr><th>City</th><td>{detailBoard.city || '—'}</td></tr>
+						<tr><th>Address</th><td>{detailBoard.address || '—'}</td></tr>
+						<tr><th>Phone</th><td>{detailBoard.phone || '—'}</td></tr>
+						<tr><th>Email</th><td>{detailBoard.email || '—'}</td></tr>
+						<tr><th>Website</th><td>{#if detailBoard.website}
+							<a href={detailBoard.website} target="_blank" rel="noopener">{detailBoard.website.replace(/^https?:\/\//, '')}</a>
+							{:else}—{/if}</td></tr>
+						<tr><th>Schools</th><td>{detailBoard.school_count}</td></tr>
+					</tbody></table>
+					<h3>Schools in this board</h3>
+					{#if schools.filter((x: any) => x.board_id === detailBoardId).length}
+						<table>
+							<thead><tr><th>School</th><th>Slug</th><th>City</th><th>Classrooms</th><th>Teachers</th></tr></thead>
+							<tbody>
+								{#each schools.filter((x: any) => x.board_id === detailBoardId) as x}
+									<tr class="clickable" onclick={() => goAdmin('schools', `/${x.id}`)}>
+										<td>{x.name}</td><td><code>{x.slug || '—'}</code></td>
+										<td>{x.city || '—'}</td><td>{x.classroom_count}</td><td>{x.teacher_count}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{:else}<p class="muted">No schools in this board yet.</p>{/if}
+					<h3>Board admins</h3>
+					{#if taxonomyPeople.board_admins.filter((a: any) => a.board_id === detailBoardId).length}
+						<table><tbody>
+							{#each taxonomyPeople.board_admins.filter((a: any) => a.board_id === detailBoardId) as a}
+								<tr><td>{personName(a.sub)}</td>
+									<td>{#if hasRole('site_admin')}
+										<button onclick={() => removeScope('board_admin', a.sub, a.board_id)}>Remove</button>
+									{/if}</td></tr>
+							{/each}
+						</tbody></table>
+					{:else}<p class="muted">No board admins assigned.</p>{/if}
+					<p><button onclick={() => goAdmin('boards')}>← All school boards</button></p>
+				{:else}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>School boards</h2>
+						{#if hasRole('site_admin')}
+							<button class="primary" onclick={() => goAdmin('boards', '/new')}>New school board</button>
 						{/if}
 					</div>
-					<p><button class="primary" onclick={addScope}>Assign admin scope</button></p>
+					<p class="muted">Board → school → classroom. Click a board for its
+						details and schools.</p>
+					<table>
+						<thead><tr><th>Board</th><th>Slug</th><th>Schools</th><th>Contact</th></tr></thead>
+						<tbody>
+							{#each boards as b}
+								<tr class="clickable" onclick={() => goAdmin('boards', `/${b.id}`)}>
+									<td>{b.name}{#if b.description}<div class="muted">{b.description}</div>{/if}</td>
+									<td><code>{b.slug || '—'}</code></td><td>{b.school_count}</td>
+									<td>{#if b.email}<div>{b.email}</div>{/if}{#if b.phone}<div>{b.phone}</div>{/if}
+										{#if b.website}<div>{b.website.replace(/^https?:\/\//, '')}</div>{/if}
+										{#if !b.email && !b.phone && !b.website}—{/if}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
+			</div>
+
+			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-schools"
+				hidden={settingsTab !== 'schools'}>
+				{#if adminLevel === 'school-new' || adminLevel === 'school-edit'}
+					<h2>{adminLevel === 'school-new' ? 'New' : 'Edit'} school</h2>
+					<div class="edit-form">
+						<label>Board
+							<select bind:value={schoolForm.board_id}>
+								{#each boards.filter((b: any) => b.can_admin) as b}
+									<option value={b.id}>{b.name}</option>
+								{/each}
+								{#if schoolForm.board_id && !boards.some((b: any) => b.id === schoolForm.board_id && b.can_admin)}
+									<option value={schoolForm.board_id}>{boardName(schoolForm.board_id)}</option>
+								{/if}
+							</select>
+						</label>
+						<label>Name <input bind:value={schoolForm.name} /></label>
+						<label>Slug <input bind:value={schoolForm.slug} placeholder="blank = from name" /></label>
+						<label class="wide">Description <textarea rows="2" bind:value={schoolForm.description}></textarea></label>
+						<label>City <input bind:value={schoolForm.city} /></label>
+						<label>Address <input bind:value={schoolForm.address} /></label>
+						<label>Phone <input bind:value={schoolForm.phone} /></label>
+						<label>Email <input bind:value={schoolForm.email} /></label>
+						<label>Website <input bind:value={schoolForm.website} /></label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveSchool}>Save school</button>
+						<button onclick={() => goAdmin('schools',
+							adminLevel === 'school-edit' ? `/${detailSchoolId}` : '')}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'hire' && detailSchool}
+					<h2>Hire / add a teacher — {detailSchool.name}</h2>
+					<p class="muted">Pick a known user to add them now, or invite by
+						Janus username/email — claiming the invite joins them to the
+						school. A Janus admin must still grant the teacher role in Janus.</p>
+					<SegmentedRadio name="hire-teacher-path" ariaLabel="How to add a teacher"
+						bind:value={hirePath}
+						options={[
+							{ value: 'known', label: 'Pick existing' },
+							{ value: 'username', label: 'Invite username' },
+							{ value: 'email', label: 'Invite email' }
+						]} />
+					<div class="edit-form">
+						{#if hirePath === 'known'}
+							<label>Known user
+								<select bind:value={hireForm.sub}>
+									<option value="">Pick a known user…</option>
+									{#each taxonomyPeople.people as person}
+										<option value={person.sub}>{person.display_name || person.username} ({person.roles?.join(', ') || 'no roles yet'})</option>
+									{/each}
+								</select>
+							</label>
+							<label><input type="checkbox" bind:checked={hireForm.is_primary}
+								style="width:auto" /> Primary school</label>
+						{:else}
+							<label>Display name (optional)
+								<input bind:value={hireForm.display_name} /></label>
+							{#if hirePath === 'username'}
+								<label>Janus username <input bind:value={hireForm.username} /></label>
+							{:else}
+								<label>Email <input type="email" bind:value={hireForm.email} /></label>
+							{/if}
+						{/if}
+					</div>
+					<div class="row">
+						<button class="primary" onclick={hireTeacher}>
+							{hirePath === 'known' ? 'Add teacher to school' : 'Create teacher invite link'}</button>
+						<button onclick={() => goAdmin('schools', `/${detailSchoolId}`)}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'scope' && detailSchool}
+					<h2>School admins — {detailSchool.name}</h2>
+					<p class="muted">Appoint a school admin for this school.
+						The Janus role grant itself is still a Janus admin step.</p>
+					<div class="edit-form">
+						<label>Known user
+							<select bind:value={scopeForm.sub}>
+								<option value="">Pick a known user…</option>
+								{#each taxonomyPeople.people as p}
+									<option value={p.sub}>{p.display_name || p.username} ({p.roles?.join(', ')})</option>
+								{/each}
+							</select>
+						</label>
+						<label>…or Janus username <input bind:value={scopeForm.username}
+							placeholder="claimed at first login" /></label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={addScope}>Assign school admin</button>
+						<button onclick={() => goAdmin('schools', `/${detailSchoolId}`)}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'school' && detailSchool}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailSchool.name}</h2>
+						<div class="row">
+							{#if detailSchool.can_admin}
+								<button class="primary"
+									onclick={() => goAdmin('schools', `/${detailSchoolId}/edit`)}>Edit school</button>
+								<button onclick={() => goAdmin('schools', `/${detailSchoolId}/hire`)}>Hire / add a teacher</button>
+								{#if hasRole('site_admin') || adminSurface === 'board'}
+									<button onclick={() => goAdmin('schools', `/${detailSchoolId}/scope`)}>Assign school admin</button>
+								{/if}
+								<button onclick={() => deleteSchool(detailSchoolId)}>Delete</button>
+							{/if}
+						</div>
+					</div>
+					<table><tbody>
+						<tr><th>Name</th><td>{detailSchool.name}</td></tr>
+						<tr><th>Slug</th><td><code>{detailSchool.slug || '—'}</code></td></tr>
+						<tr><th>School board</th><td>
+							<button onclick={() => goAdmin('boards', `/${detailSchool.board_id}`)}>{detailSchool.board_name}</button></td></tr>
+						<tr><th>Description</th><td>{detailSchool.description || '—'}</td></tr>
+						<tr><th>City</th><td>{detailSchool.city || '—'}</td></tr>
+						<tr><th>Address</th><td>{detailSchool.address || '—'}</td></tr>
+						<tr><th>Phone</th><td>{detailSchool.phone || '—'}</td></tr>
+						<tr><th>Email</th><td>{detailSchool.email || '—'}</td></tr>
+						<tr><th>Website</th><td>{#if detailSchool.website}
+							<a href={detailSchool.website} target="_blank" rel="noopener">{detailSchool.website.replace(/^https?:\/\//, '')}</a>
+							{:else}—{/if}</td></tr>
+						<tr><th>Classrooms</th><td>{detailSchool.classroom_count}</td></tr>
+						<tr><th>Teachers</th><td>{detailSchool.teacher_count}</td></tr>
+					</tbody></table>
+					<h3>Teachers in this school</h3>
+					{#if taxonomyPeople.teacher_schools.filter((m: any) => m.school_id === detailSchoolId).length}
+						<table>
+							<thead><tr><th>Teacher</th><th>Primary</th><th></th></tr></thead>
+							<tbody>
+								{#each taxonomyPeople.teacher_schools.filter((m: any) => m.school_id === detailSchoolId) as m}
+									<tr><td>{personName(m.teacher_sub)}</td>
+										<td>{m.is_primary ? '★' : ''}</td>
+										<td>{#if detailSchool.can_admin}
+											<button onclick={() => removeMembership(m.teacher_sub, m.school_id)}>Remove</button>
+										{/if}</td></tr>
+								{/each}
+							</tbody>
+						</table>
+					{:else}<p class="muted">No teachers in this school yet.</p>{/if}
+					<h3>School admins</h3>
+					{#if taxonomyPeople.school_admins.filter((a: any) => a.school_id === detailSchoolId).length}
+						<table><tbody>
+							{#each taxonomyPeople.school_admins.filter((a: any) => a.school_id === detailSchoolId) as a}
+								<tr><td>{personName(a.sub)}</td>
+									<td>{#if hasRole('site_admin') || adminSurface === 'board'}
+										<button onclick={() => removeScope('school_admin', a.sub, 0, a.school_id)}>Remove</button>
+									{/if}</td></tr>
+							{/each}
+						</tbody></table>
+					{:else}<p class="muted">No school admins assigned.</p>{/if}
+					<h3>Classrooms in this school</h3>
+					{#if classrooms.filter((c: any) => c.school_id === detailSchoolId).length}
+						<table>
+							<thead><tr><th>Classroom</th><th>Teacher</th><th>School year</th><th>Room</th><th>Students</th><th>Status</th></tr></thead>
+							<tbody>
+								{#each classrooms.filter((c: any) => c.school_id === detailSchoolId) as c}
+									<tr class="clickable" onclick={() => openAdminClassroom(c.id)}>
+										<td>{c.name}</td><td>{personName(c.teacher_sub)}</td>
+										<td>{c.school_year_label || '—'}</td>
+										<td>{[c.floor && `Floor ${c.floor}`, c.room_number && `Room ${c.room_number}`].filter(Boolean).join(' · ') || '—'}</td>
+										<td>{c.student_count}</td>
+										<td><span class="chip {c.status === 'closed' ? 'shaky' : 'solid'}">{c.status === 'closed' ? 'closed' : 'active'}</span></td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{:else}<p class="muted">No classrooms in this school yet.</p>{/if}
+					{@render invitesPanel()}
+					<p><button onclick={() => goAdmin('schools')}>← All schools</button></p>
+				{:else}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{adminSurface === 'school' ? 'My school & teachers' : 'Schools'}{#if selectedBoardId} <span class="muted">· {boardName(selectedBoardId)}</span>{/if}</h2>
+						{#if boards.some((b: any) => b.can_admin)}
+							<button class="primary" onclick={() => newSchoolForBoard(selectedBoardId || boards.find((b: any) => b.can_admin)?.id || 0)}>New school</button>
+						{/if}
+					</div>
+					{#if selectedBoardId}
+						<p class="muted"><button onclick={() => (selectedBoardId = 0)}>← All boards</button></p>
+					{/if}
+					<table>
+						<thead><tr><th>School</th><th>Slug</th><th>Board</th><th>City</th><th>Contact</th><th>Classrooms</th><th>Teachers</th></tr></thead>
+						<tbody>
+							{#each schools.filter((s: any) => !selectedBoardId || s.board_id === selectedBoardId) as s}
+								<tr class="clickable" onclick={() => goAdmin('schools', `/${s.id}`)}>
+									<td>{s.name}{#if s.description}<div class="muted">{s.description}</div>{/if}</td>
+									<td><code>{s.slug || '—'}</code></td><td>{s.board_name}</td><td>{s.city || '—'}</td>
+									<td>{#if s.email}<div>{s.email}</div>{/if}{#if s.phone}<div>{s.phone}</div>{/if}
+										{#if s.website}<div>{s.website.replace(/^https?:\/\//, '')}</div>{/if}
+										{#if !s.email && !s.phone && !s.website}—{/if}</td>
+									<td>{s.classroom_count}</td><td>{s.teacher_count}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					{@render invitesPanel()}
 				{/if}
 			</div>
 
@@ -2819,105 +3178,151 @@
 
 			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-holidays"
 				hidden={settingsTab !== 'holidays'}>
-				<h2>School holidays</h2>
-				<p>{@render daysLeft(calendar)}</p>
-				<p class="muted">Closures by school year. Province-wide entries
-					(seeded Ontario holidays, editable) apply everywhere;
-					board entries cover a board (PA days); school entries
-					override/add for one school. PA days are board-specific
-					and are not seeded.</p>
-				<div class="row">
-					<label>School year
-						<select bind:value={closureYearId}
-							onchange={() => { closureForm.school_year_id = closureYearId; loadClosures(); }}>
-							{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
-						</select>
-					</label>
-				</div>
-				<table>
-					<thead><tr><th>Closure</th><th>Kind</th><th>Dates</th><th>Scope</th><th></th></tr></thead>
-					<tbody>
-						{#each closures as c}
-							<tr class="clickable" onclick={() => { if (c.can_edit) closureForm = { ...c, school_year_id: closureYearId }; }}>
-								<td>{c.name}{#if c.seeded} <span class="chip">seeded</span>{/if}</td>
-								<td>{c.kind}</td>
-								<td>{c.starts_on}{#if c.ends_on !== c.starts_on} – {c.ends_on}{/if}</td>
-								<td>{c.school_id ? schoolName(c.school_id)
-									: c.board_id ? boardName(c.board_id) : 'province-wide'}</td>
-								<td>{#if c.can_edit}
-									<button onclick={(e) => { e.stopPropagation(); deleteClosure(c.id); }}>Delete</button>
-								{/if}</td>
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-				<h3>{closureForm.id ? 'Edit' : 'New'} closure</h3>
-				<div class="edit-form">
-					<label>Name <input bind:value={closureForm.name} placeholder="PA day" /></label>
-					<label>Kind
-						<select bind:value={closureForm.kind}>
-							<option value="stat">Stat holiday</option>
-							<option value="pa">PA day</option>
-							<option value="seasonal">Seasonal closure</option>
-							<option value="other">Other</option>
-						</select>
-					</label>
-					<label>Starts <input type="date" bind:value={closureForm.starts_on} /></label>
-					<label>Ends <input type="date" bind:value={closureForm.ends_on} /></label>
-					{#if adminSurface !== 'school'}
-					<label>Board{adminSurface === 'settings' ? ' (blank = province-wide)' : ''}
-						<select bind:value={closureForm.board_id}>
-							{#if adminSurface === 'settings'}<option value={0}>Province-wide</option>{/if}
-							{#each boards.filter((b: any) => b.can_admin) as b}<option value={b.id}>{b.name}</option>{/each}
-						</select>
-					</label>
-					{/if}
-					<label>{adminSurface === 'school' ? 'School' : 'School override (optional)'}
-						<select bind:value={closureForm.school_id}>
-							{#if adminSurface !== 'school'}<option value={0}>Whole board / province</option>{/if}
-							{#each schools.filter((x: any) => x.can_admin && (adminSurface === 'school' || !closureForm.board_id || x.board_id === closureForm.board_id)) as s}<option value={s.id}>{s.name} · {s.board_name}</option>{/each}
-						</select>
-					</label>
-				</div>
-				<div class="row">
-					<button class="primary" onclick={saveClosure}>Save closure</button>
-					{#if closureForm.id}
-						<button onclick={resetClosureForm}>Cancel edit</button>
-					{/if}
-				</div>
+				{#if adminLevel === 'closure-new' || adminLevel === 'closure-edit'}
+					<h2>{adminLevel === 'closure-new' ? 'New' : 'Edit'} closure</h2>
+					<div class="edit-form">
+						<label>Name <input bind:value={closureForm.name} placeholder="PA day" /></label>
+						<label>Kind
+							<select bind:value={closureForm.kind}>
+								<option value="stat">Stat holiday</option>
+								<option value="pa">PA day</option>
+								<option value="seasonal">Seasonal closure</option>
+								<option value="other">Other</option>
+							</select>
+						</label>
+						<label>Starts <input type="date" bind:value={closureForm.starts_on} /></label>
+						<label>Ends <input type="date" bind:value={closureForm.ends_on} /></label>
+						{#if adminSurface !== 'school'}
+						<label>Board{adminSurface === 'settings' ? ' (blank = province-wide)' : ''}
+							<select bind:value={closureForm.board_id}>
+								{#if adminSurface === 'settings'}<option value={0}>Province-wide</option>{/if}
+								{#each boards.filter((b: any) => b.can_admin) as b}<option value={b.id}>{b.name}</option>{/each}
+							</select>
+						</label>
+						{/if}
+						<label>{adminSurface === 'school' ? 'School' : 'School override (optional)'}
+							<select bind:value={closureForm.school_id}>
+								{#if adminSurface !== 'school'}<option value={0}>Whole board / province</option>{/if}
+								{#each schools.filter((x: any) => x.can_admin && (adminSurface === 'school' || !closureForm.board_id || x.board_id === closureForm.board_id)) as s}<option value={s.id}>{s.name} · {s.board_name}</option>{/each}
+							</select>
+						</label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveClosure}>Save closure</button>
+						<button onclick={() => goAdmin('holidays',
+							adminLevel === 'closure-edit' ? `/${detailClosureId}` : '')}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'closure' && detailClosure}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailClosure.name}{#if detailClosure.seeded} <span class="chip">seeded</span>{/if}</h2>
+						{#if detailClosure.can_edit}
+							<div class="row">
+								<button class="primary"
+									onclick={() => goAdmin('holidays', `/${detailClosureId}/edit`)}>Edit closure</button>
+								<button onclick={() => deleteClosure(detailClosureId)}>Delete</button>
+							</div>
+						{/if}
+					</div>
+					<table><tbody>
+						<tr><th>Name</th><td>{detailClosure.name}</td></tr>
+						<tr><th>Kind</th><td>{detailClosure.kind}</td></tr>
+						<tr><th>Dates</th><td>{detailClosure.starts_on}{#if detailClosure.ends_on !== detailClosure.starts_on} – {detailClosure.ends_on}{/if}</td></tr>
+						<tr><th>Scope</th><td>{detailClosure.school_id ? schoolName(detailClosure.school_id)
+							: detailClosure.board_id ? boardName(detailClosure.board_id) : 'province-wide'}</td></tr>
+						<tr><th>School year</th><td>{schoolYears.find((y: any) => y.id === closureYearId)?.label ?? '—'}</td></tr>
+					</tbody></table>
+					<p><button onclick={() => goAdmin('holidays')}>← All closures</button></p>
+				{:else}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>School holidays</h2>
+						<button class="primary" onclick={() => goAdmin('holidays', '/new')}>New closure</button>
+					</div>
+					<p>{@render daysLeft(calendar)}</p>
+					<p class="muted">Closures by school year. Province-wide entries
+						(seeded Ontario holidays, editable) apply everywhere;
+						board entries cover a board (PA days); school entries
+						override/add for one school. PA days are board-specific
+						and are not seeded.</p>
+					<div class="row">
+						<label>School year
+							<select bind:value={closureYearId}
+								onchange={() => { closureForm.school_year_id = closureYearId; loadClosures(); }}>
+								{#each schoolYears as y}<option value={y.id}>{y.label}</option>{/each}
+							</select>
+						</label>
+					</div>
+					<table>
+						<thead><tr><th>Closure</th><th>Kind</th><th>Dates</th><th>Scope</th></tr></thead>
+						<tbody>
+							{#each closures as c}
+								<tr class="clickable" onclick={() => goAdmin('holidays', `/${c.id}`)}>
+									<td>{c.name}{#if c.seeded} <span class="chip">seeded</span>{/if}</td>
+									<td>{c.kind}</td>
+									<td>{c.starts_on}{#if c.ends_on !== c.starts_on} – {c.ends_on}{/if}</td>
+									<td>{c.school_id ? schoolName(c.school_id)
+										: c.board_id ? boardName(c.board_id) : 'province-wide'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
 			</div>
 
 			<div class="panel" role="tabpanel" aria-labelledby="settings-tab-school-years"
 			hidden={settingsTab !== 'school-years'}>
-			<h2>School years</h2>
-			<p class="muted">Site admin sets up years; every classroom
-				belongs to one. Student ledgers follow the student
-				across years.</p>
-			<table>
-				<thead><tr><th>Label</th><th>Starts</th><th>Ends</th><th>Classrooms</th><th></th></tr></thead>
-				<tbody>
-					{#each schoolYears as y}
-						<tr class="clickable" onclick={() => (yearForm = { ...y })}>
-							<td>{y.label}</td><td>{y.starts_on}</td><td>{y.ends_on}</td>
-							<td>{y.classroom_count}</td>
-							<td><button onclick={(e) => { e.stopPropagation(); deleteSchoolYear(y.id); }}>Delete</button></td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-			{#if hasRole('site_admin')}
-			<h3>{yearForm.id ? 'Edit' : 'New'} school year</h3>
-			<div class="edit-form">
-				<label>Label <input bind:value={yearForm.label} placeholder="2026-2027" /></label>
-				<label>Starts <input type="date" bind:value={yearForm.starts_on} /></label>
-				<label>Ends <input type="date" bind:value={yearForm.ends_on} /></label>
+				{#if adminLevel === 'year-new' || adminLevel === 'year-edit'}
+					<h2>{adminLevel === 'year-new' ? 'New' : 'Edit'} school year</h2>
+					<div class="edit-form">
+						<label>Label <input bind:value={yearForm.label} placeholder="2026-2027" /></label>
+						<label>Starts <input type="date" bind:value={yearForm.starts_on} /></label>
+						<label>Ends <input type="date" bind:value={yearForm.ends_on} /></label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveSchoolYear}>Save school year</button>
+						<button onclick={() => goAdmin('school-years',
+							adminLevel === 'year-edit' ? `/${detailYearId}` : '')}>Cancel</button>
+					</div>
+				{:else if adminLevel === 'year' && detailYear}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailYear.label}</h2>
+						{#if hasRole('site_admin')}
+							<div class="row">
+								<button class="primary"
+									onclick={() => goAdmin('school-years', `/${detailYearId}/edit`)}>Edit school year</button>
+								<button onclick={() => deleteSchoolYear(detailYearId)}>Delete</button>
+							</div>
+						{/if}
+					</div>
+					<table><tbody>
+						<tr><th>Label</th><td>{detailYear.label}</td></tr>
+						<tr><th>Starts</th><td>{detailYear.starts_on}</td></tr>
+						<tr><th>Ends</th><td>{detailYear.ends_on}</td></tr>
+						<tr><th>Classrooms</th><td>{detailYear.classroom_count}</td></tr>
+					</tbody></table>
+					<p><button onclick={() => goAdmin('school-years')}>← All school years</button></p>
+				{:else}
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>School years</h2>
+						{#if hasRole('site_admin')}
+							<button class="primary" onclick={() => goAdmin('school-years', '/new')}>New school year</button>
+						{/if}
+					</div>
+					<p class="muted">Site admin sets up years; every classroom
+						belongs to one. Student ledgers follow the student
+						across years.</p>
+					<table>
+						<thead><tr><th>Label</th><th>Starts</th><th>Ends</th><th>Classrooms</th></tr></thead>
+						<tbody>
+							{#each schoolYears as y}
+								<tr class="clickable" onclick={() => goAdmin('school-years', `/${y.id}`)}>
+									<td>{y.label}</td><td>{y.starts_on}</td><td>{y.ends_on}</td>
+									<td>{y.classroom_count}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
 			</div>
-			<div class="row">
-				<button class="primary" onclick={saveSchoolYear}>Save school year</button>
-				{#if yearForm.id}<button onclick={() => (yearForm = { id: 0, label: '', starts_on: '', ends_on: '' })}>Cancel edit</button>{/if}
-			</div>
-			{/if}
-		</div>
 
 		<div class="panel" role="tabpanel" aria-labelledby="settings-tab-database"
 				hidden={settingsTab !== 'database'}>
