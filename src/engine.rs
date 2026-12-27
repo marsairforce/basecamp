@@ -88,7 +88,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
             .parse::<i64>()
             .map(|a| (a - p.answer.parse::<i64>().unwrap_or(0)).abs() <= p.tolerance)
             .unwrap_or(false),
-        "match" | "map-label" | "map-colour" => {
+        "match" | "map-label" | "map-colour" | "sort-columns" => {
             let want: serde_json::Value = serde_json::from_str(&p.answer).ok()?;
             let got: serde_json::Value = serde_json::from_str(resp).unwrap_or_default();
             want == got
@@ -120,7 +120,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     } else {
         "wrong-choice".to_string()
     };
-    let explanation = if p.kind == "map-label" || p.kind == "map-colour" {
+    let explanation = if p.kind == "map-label" || p.kind == "map-colour" || p.kind == "sort-columns" {
         // Score per label in the explanation even though the item
         // counts correct only when every label lands home.
         let want: serde_json::Value = serde_json::from_str(&p.answer).unwrap_or_default();
@@ -284,6 +284,367 @@ const SOCIAL: &[(i64,&str,&str,&[&str],&str)] = &[
  (9,"Which order is chronological?","1867, 1914, 1945, 1982",&["1867, 1914, 1945, 1982","1945, 1867, 1982, 1914","1982, 1945, 1914, 1867","1914, 1982, 1867, 1945"],"Chronological means earliest to latest."),
 ];
 
+/// Vertical/column arithmetic, worksheet style: operands
+/// stacked with place values aligned, operator at the left,
+/// rule line under. Rendered monospace by the web UI (it
+/// detects the rule line). Answer box sits below as usual.
+pub fn vertical_prompt(a: i64, op: &str, b: i64) -> String {
+    let w = a.to_string().len().max(b.to_string().len());
+    format!("  {a:>w$}\n{op} {b:>w$}\n{}", "─".repeat(w + 2))
+}
+
+/// Long-division bracket: quotient space above the dividend.
+pub fn long_division_prompt(dividend: i64, divisor: i64) -> String {
+    let d = dividend.to_string();
+    format!("{}___\n{divisor} ) {d}\n{}",
+        " ".repeat(divisor.to_string().len() + 3),
+        "─".repeat(divisor.to_string().len() + 3 + d.len()))
+}
+
+/// Horizontal by default; `format: "vertical"` stacks it.
+fn arith_prompt(p: &serde_json::Value, a: i64, op: &str, b: i64) -> String {
+    if p["format"].as_str() == Some("vertical") {
+        vertical_prompt(a, op, b)
+    } else {
+        format!("{a} {op} {b} = ?")
+    }
+}
+
+const WP_NAMES: &[&str] = &["Maya", "Liam", "Priya", "Noah", "Aisha", "Lucas",
+    "Emma", "Mateo", "Chloé", "Ethan", "Fatima", "Olivia", "Hugo", "Zoe"];
+const WP_OBJECTS: &[(&str, &str)] = &[
+    ("hockey cards", "cards"), ("maple candies", "candies"),
+    ("stickers", "stickers"), ("marbles", "marbles"),
+    ("library books", "books"), ("pencils", "pencils"),
+    ("apples from the orchard", "apples"), ("seashells", "seashells"),
+    ("toy cars", "cars"), ("crayons", "crayons"),
+];
+
+/// Generated story problem. Returns (prompt, answer, why);
+/// prompt ends with the unit to answer in. Level 1-6 scales
+/// number size and sentence length; steps 1 or 2.
+pub fn word_problem(rng: &mut impl Rng, level: i64, operation: &str,
+                    steps: i64) -> (String, i64, String) {
+    let name = WP_NAMES[rng.gen_range(0..WP_NAMES.len())];
+    let name2 = WP_NAMES[rng.gen_range(0..WP_NAMES.len())];
+    let (objects, unit) = WP_OBJECTS[rng.gen_range(0..WP_OBJECTS.len())];
+    let max = [10i64, 20, 50, 100, 250, 500][(level.clamp(1, 6) - 1) as usize];
+    let op = if operation == "mixed" {
+        ["add", "sub", "mul", "div", "money", "time"][rng.gen_range(0..6)]
+    } else { operation };
+    let two = steps >= 2;
+    match op {
+        "sub" if two => {
+            let a = rng.gen_range(max / 2..=max);
+            let b = rng.gen_range(2..a / 2);
+            let c = rng.gen_range(2..=(a - b) / 2);
+            (format!("{name} had {a} {objects}. {name} gave {b} to {name2}, then lost {c} more. How many {unit} does {name} have left?\nAnswer in {unit}."),
+             a - b - c,
+             format!("{a} − {b} = {}, then {} − {c} = {}.", a - b, a - b, a - b - c))
+        }
+        "sub" => {
+            let a = rng.gen_range(5..=max);
+            let b = rng.gen_range(2..a);
+            (format!("{name} had {a} {objects}. {name} gave {b} to {name2}. How many {unit} are left?\nAnswer in {unit}."),
+             a - b, format!("{a} − {b} = {}.", a - b))
+        }
+        "mul" if two => {
+            let groups = rng.gen_range(2..=9);
+            let each = rng.gen_range(2..=9);
+            let extra = rng.gen_range(2..=20);
+            (format!("{name} packed {groups} bags with {each} {objects} in each bag, then found {extra} more {unit} loose. How many {unit} in all?\nAnswer in {unit}."),
+             groups * each + extra,
+             format!("{groups} × {each} = {}, plus {extra} makes {}.",
+                     groups * each, groups * each + extra))
+        }
+        "mul" => {
+            let groups = rng.gen_range(2..=9);
+            let each = rng.gen_range(2..=9);
+            (format!("{name} has {groups} bags. Each bag holds {each} {objects}. How many {unit} in all?\nAnswer in {unit}."),
+             groups * each,
+             format!("{groups} groups of {each} is {groups} × {each} = {}.", groups * each))
+        }
+        "div" if two => {
+            let per = rng.gen_range(2..=9);
+            let kids = rng.gen_range(2..=9);
+            let extra = rng.gen_range(2..=20);
+            (format!("{name} baked {} muffins, gave {extra} to a neighbour, and shared the rest equally among {kids} friends. How many muffins did each friend get?\nAnswer in muffins.",
+                     per * kids + extra),
+             per,
+             format!("{} − {extra} = {}, and {} ÷ {kids} = {per}.",
+                     per * kids + extra, per * kids, per * kids))
+        }
+        "div" => {
+            let per = rng.gen_range(2..=9);
+            let kids = rng.gen_range(2..=9);
+            (format!("{name} shares {} {objects} equally among {kids} friends. How many {unit} does each friend get?\nAnswer in {unit}.",
+                     per * kids),
+             per, format!("{} ÷ {kids} = {per}, because {kids} × {per} = {}.",
+                          per * kids, per * kids))
+        }
+        "money" if two => {
+            let price = rng.gen_range(2..=9);
+            let count = rng.gen_range(2..=6);
+            let paid = ((price * count) / 10 + 1) * 10;
+            (format!("{name} buys {count} hot chocolates at the arena for ${price} each and pays with ${paid}. How much change, in dollars?\nAnswer in dollars."),
+             paid - price * count,
+             format!("{count} × ${price} = ${}, and ${paid} − ${} = ${} change.",
+                     price * count, price * count, paid - price * count))
+        }
+        "money" => {
+            let loonies = rng.gen_range(1..=8);
+            let toonies = rng.gen_range(1..=5);
+            (format!("{name} has {loonies} loonies and {toonies} toonies in a piggy bank. How many dollars is that?\nAnswer in dollars."),
+             loonies + 2 * toonies,
+             format!("Loonies are $1 and toonies are $2: {loonies} + {} = ${}.",
+                     2 * toonies, loonies + 2 * toonies))
+        }
+        "time" if two => {
+            let start = rng.gen_range(1..=6);
+            let skate = rng.gen_range(20..=50);
+            let walk = rng.gen_range(5..=20);
+            (format!("{name} starts skating at {start}:00, skates for {skate} minutes, then walks home for {walk} minutes. How many minutes after {start}:00 does {name} get home?\nAnswer in minutes."),
+             skate + walk,
+             format!("{skate} + {walk} = {} minutes.", skate + walk))
+        }
+        "time" => {
+            let start = rng.gen_range(1..=9);
+            let mins = [15i64, 20, 30, 40, 45][rng.gen_range(0..5)];
+            (format!("Hockey practice starts at {start}:00 and lasts {mins} minutes. How many minutes after {start}:00 does it end?\nAnswer in minutes."),
+             mins, format!("It ends {mins} minutes after {start}:00."))
+        }
+        _ if two => {
+            let a = rng.gen_range(5..=max);
+            let b = rng.gen_range(2..=max / 2);
+            let c = rng.gen_range(2..=(a + b) / 2);
+            (format!("{name} collected {a} {objects} on Saturday and {b} more on Sunday, then gave {c} to {name2}. How many {unit} does {name} have now?\nAnswer in {unit}."),
+             a + b - c,
+             format!("{a} + {b} = {}, then {} − {c} = {}.", a + b, a + b, a + b - c))
+        }
+        _ => {
+            let a = rng.gen_range(2..=max);
+            let b = rng.gen_range(2..=max);
+            (format!("{name} has {a} {objects}. {name2} gives {name} {b} more. How many {unit} does {name} have now?\nAnswer in {unit}."),
+             a + b, format!("{a} + {b} = {}.", a + b))
+        }
+    }
+}
+
+/// Sort-columns banks: (columns, [(item, column)], prompt).
+/// Sentence mode tags each word with its part of speech.
+pub fn sort_bank(category: &str, level: i64, rng: &mut impl Rng, count: usize)
+    -> (Vec<String>, Vec<(String, String)>, String)
+{
+    if category == "odd-even" {
+        let mut nums: Vec<i64> = (3..=30).collect();
+        shuffle(&mut nums, rng);
+        let mut picked: Vec<(String, String)> = Vec::new();
+        for want_even in [true, false] {
+            if let Some(n) = nums.iter().find(|n| (**n % 2 == 0) == want_even) {
+                picked.push((n.to_string(),
+                    if want_even { "Even" } else { "Odd" }.into()));
+            }
+        }
+        for n in nums {
+            if picked.len() >= count { break; }
+            let pair = (n.to_string(),
+                if n % 2 == 0 { "Even" } else { "Odd" }.to_string());
+            if !picked.contains(&pair) { picked.push(pair); }
+        }
+        shuffle(&mut picked, rng);
+        return (vec!["Odd".into(), "Even".into()], picked,
+                "Sort the numbers: odd or even?".into());
+    }
+    let bank: (Vec<&str>, Vec<(&str, &str)>, &str) = match category {
+        "short-long-a" => (vec!["Short a", "Long a"], vec![
+            ("cat","Short a"),("map","Short a"),("hat","Short a"),("bat","Short a"),
+            ("cake","Long a"),("rain","Long a"),("name","Long a"),("day","Long a"),
+            ("sad","Short a"),("game","Long a"),("apple","Short a"),("train","Long a")],
+            "Sort the words: short a or long a?"),
+        "noun-verb" => (vec!["Noun", "Verb"], vec![
+            ("dog","Noun"),("run","Verb"),("school","Noun"),("jump","Verb"),
+            ("apple","Noun"),("sing","Verb"),("teacher","Noun"),("swim","Verb"),
+            ("river","Noun"),("write","Verb"),("bicycle","Noun"),("dance","Verb")],
+            "Sort the words: noun (person, place or thing) or verb (action)?"),
+        "adjective-adverb" => (vec!["Adjective", "Adverb"], vec![
+            ("happy","Adjective"),("quickly","Adverb"),("blue","Adjective"),
+            ("slowly","Adverb"),("tall","Adjective"),("gently","Adverb"),
+            ("brave","Adjective"),("loudly","Adverb"),("tiny","Adjective"),
+            ("carefully","Adverb"),("bright","Adjective"),("suddenly","Adverb")],
+            "Sort the words: adjective (describes a noun) or adverb (describes a verb)?"),
+        "living-nonliving" => (vec!["Living", "Non-living"], vec![
+            ("🐶 dog","Living"),("🪨 rock","Non-living"),("🌳 tree","Living"),
+            ("🚗 car","Non-living"),("🐠 fish","Living"),("📚 book","Non-living"),
+            ("🦋 butterfly","Living"),("☀️ sun","Non-living"),("🌸 flower","Living"),
+            ("🪑 chair","Non-living"),("🐵 monkey","Living"),("⚽ ball","Non-living")],
+            "Sort them: living or non-living?"),
+        "province-territory" => (vec!["Province", "Territory"], vec![
+            ("Ontario","Province"),("Yukon","Territory"),("Quebec","Province"),
+            ("Nunavut","Territory"),("Alberta","Province"),
+            ("Northwest Territories","Territory"),("Manitoba","Province"),
+            ("Nova Scotia","Province"),("Saskatchewan","Province"),
+            ("New Brunswick","Province")],
+            "Sort them: province or territory?"),
+        "sentence" => {
+            // (level, [(word, part of speech)])
+            let sentences: &[(i64, &[(&str, &str)])] = &[
+                (2, &[("The","Other"),("cat","Noun"),("sleeps","Verb"),
+                      ("quietly","Adverb")]),
+                (2, &[("My","Other"),("dog","Noun"),("runs","Verb"),
+                      ("fast","Adverb")]),
+                (3, &[("The","Other"),("happy","Adjective"),("children","Noun"),
+                      ("played","Verb"),("outside","Adverb")]),
+                (3, &[("A","Other"),("tall","Adjective"),("tree","Noun"),
+                      ("grows","Verb"),("slowly","Adverb")]),
+                (4, &[("The","Other"),("brave","Adjective"),("firefighter","Noun"),
+                      ("climbed","Verb"),("the","Other"),("ladder","Noun"),
+                      ("carefully","Adverb")]),
+                (4, &[("Our","Other"),("team","Noun"),("won","Verb"),
+                      ("the","Other"),("big","Adjective"),("game","Noun"),
+                      ("yesterday","Adverb")]),
+                (5, &[("The","Other"),("curious","Adjective"),("scientist","Noun"),
+                      ("examined","Verb"),("the","Other"),("strange","Adjective"),
+                      ("rock","Noun"),("closely","Adverb")]),
+                (6, &[("During","Other"),("winter","Noun"),("the","Other"),
+                      ("frozen","Adjective"),("lake","Noun"),("gleamed","Verb"),
+                      ("brightly","Adverb"),("under","Other"),("pale","Adjective"),
+                      ("sunlight","Noun")]),
+            ];
+            let pool: Vec<_> = sentences.iter()
+                .filter(|(l, _)| *l <= level.max(2)).collect();
+            let (_, words) = pool[rng.gen_range(0..pool.len())];
+            // Duplicate words (The/the) would collide as map
+            // keys; keep first occurrence, sentence still shown.
+            let mut seen = std::collections::HashSet::new();
+            let items: Vec<(String, String)> = words.iter()
+                .filter(|(w, _)| seen.insert(w.to_lowercase()))
+                .map(|(w, c)| (w.to_string(), c.to_string())).collect();
+            let sentence = words.iter().map(|(w, _)| *w)
+                .collect::<Vec<_>>().join(" ");
+            return (vec!["Noun".into(), "Verb".into(), "Adjective".into(),
+                         "Adverb".into(), "Other".into()],
+                    items,
+                    format!("Sort each word of the sentence into its part of speech:\n“{sentence}.”"));
+        }
+        _ => (vec!["Short e", "Long e"], vec![
+            ("bed","Short e"),("red","Short e"),("hen","Short e"),("ten","Short e"),
+            ("tree","Long e"),("see","Long e"),("green","Long e"),("feet","Long e"),
+            ("egg","Short e"),("sheep","Long e"),("bell","Short e"),("leaf","Long e")],
+            "Sort the words: short e or long e?"),
+    };
+    let (cols, mut items, prompt) = bank;
+    // Balanced pick: shuffle, then take count keeping both
+    // columns represented.
+    shuffle(&mut items, rng);
+    let mut picked: Vec<(String, String)> = Vec::new();
+    for col in &cols {
+        if let Some(it) = items.iter().find(|(_, c)| c == col) {
+            picked.push((it.0.to_string(), it.1.to_string()));
+        }
+    }
+    for it in items {
+        if picked.len() >= count { break; }
+        let pair = (it.0.to_string(), it.1.to_string());
+        if !picked.contains(&pair) { picked.push(pair); }
+    }
+    shuffle(&mut picked, rng);
+    (cols.iter().map(|c| c.to_string()).collect(), picked, prompt.to_string())
+}
+
+/// Punctuation bank: (level, mode, prompt, answer, choices, why).
+/// Modes: choose (pick the mark), fix (pick the corrected
+/// sentence), comma (tap where the comma goes — choices are
+/// "after <word>").
+pub const PUNCTUATION: &[(i64, &str, &str, &str, &[&str], &str)] = &[
+    (1, "choose", "Which mark ends this sentence?\nThe cat is sleeping ___", ".",
+     &[".", "?", "!"], "It tells us something, so it ends with a period."),
+    (1, "choose", "Which mark ends this sentence?\nWhere is my hat ___", "?",
+     &[".", "?", "!"], "It asks a question, so it ends with a question mark."),
+    (1, "choose", "Which mark ends this sentence?\nWatch out for the puddle ___", "!",
+     &[".", "?", "!"], "It shows strong feeling, so it ends with an exclamation mark."),
+    (2, "choose", "Which mark ends this sentence?\nCan we go skating today ___", "?",
+     &[".", "?", "!"], "It asks a question."),
+    (2, "fix", "Which sentence is written correctly?", "My dog loves snow.",
+     &["my dog loves snow.", "My dog loves snow.", "My dog loves snow"],
+     "Sentences start with a capital letter and end with a period."),
+    (2, "fix", "Which sentence is written correctly?", "We went to Ottawa in July.",
+     &["We went to ottawa in july.", "we went to Ottawa in July.", "We went to Ottawa in July."],
+     "Names of places and months start with capital letters."),
+    (3, "comma", "Tap where the comma goes:\nI bought apples bananas and grapes at the market.",
+     "after apples", &["after apples", "after bought", "after grapes"],
+     "Commas separate items in a list: apples, bananas and grapes."),
+    (3, "fix", "Which sentence is written correctly?", "Don't forget your mittens!",
+     &["Dont forget your mittens!", "Don't forget your mittens!", "Don't forget your mittens"],
+     "Don't is short for do not — the apostrophe shows the missing letter."),
+    (3, "choose", "Which word is correct?\nThe ___ tail is wagging.", "dog's",
+     &["dogs", "dog's", "dogs'"], "The tail belongs to one dog: dog's."),
+    (4, "comma", "Tap where the comma goes:\nAfter the game we had hot chocolate.",
+     "after game", &["after game", "after we", "after hot"],
+     "A comma follows the opening phrase: After the game, we…"),
+    (4, "fix", "Which sentence is written correctly?", "“We won!” shouted Maya.",
+     &["We won! shouted Maya.", "“We won!” shouted Maya.", "“We won” shouted Maya!"],
+     "Speech marks wrap the exact words spoken."),
+    (4, "choose", "Which word is correct?\n___ going to the library after school.", "We're",
+     &["Were", "We're", "Where"], "We're is short for we are."),
+    (5, "comma", "Tap where the comma goes:\nMy brother who lives in Halifax is visiting.",
+     "after brother", &["after brother", "after lives", "after visiting"],
+     "Commas set off the extra information: My brother, who lives in Halifax, is visiting. (One shown here.)"),
+    (5, "fix", "Which sentence is written correctly?", "The students' projects filled the hall.",
+     &["The student's projects filled the hall.", "The students projects filled the hall.", "The students' projects filled the hall."],
+     "The projects belong to many students: students'."),
+    (5, "choose", "Which mark belongs here?\nBring three things ___ a pencil, a ruler and a notebook.", ":",
+     &[";", ":", ","], "A colon introduces a list."),
+    (6, "comma", "Tap where the comma goes:\nHowever the trail was icy so we turned back.",
+     "after However", &["after However", "after trail", "after back"],
+     "A comma follows an opening transition word: However, the trail…"),
+    (6, "fix", "Which sentence is written correctly?", "It's a long drive to Winnipeg; we left at dawn.",
+     &["Its a long drive to Winnipeg; we left at dawn.", "It's a long drive to Winnipeg; we left at dawn.", "It's a long drive to Winnipeg, we left at dawn."],
+     "It's means it is, and a semicolon joins two complete thoughts."),
+    (6, "choose", "Which mark belongs here?\nThe museum ___ which opened in 1967 ___ is free on Sundays.", "—",
+     &["—", ";", ":"], "Dashes set off extra information in the middle of a sentence."),
+];
+
+/// Picture sets for early counting: (slug, glyph, plural name).
+pub const COUNTING_PICTURES: &[(&str, &str, &str)] = &[
+    ("dots", "●", "dots"), ("watermelon", "🍉", "watermelon slices"),
+    ("banana", "🍌", "bananas"), ("monkey", "🐵", "monkey faces"),
+    ("apple", "🍎", "apples"), ("star", "⭐", "stars"),
+    ("dog", "🐶", "dogs"), ("cat", "🐱", "cats"),
+    ("fish", "🐠", "fish"), ("flower", "🌸", "flowers"),
+    ("rocket", "🚀", "rockets"), ("balloon", "🎈", "balloons"),
+];
+
+pub fn counting_picture(slug: &str) -> (&'static str, &'static str) {
+    COUNTING_PICTURES.iter().find(|(s, _, _)| *s == slug)
+        .map(|(_, g, name)| (*g, *name)).unwrap_or(("●", "dots"))
+}
+
+/// Counting dots, grouped the way we want kids to see numbers:
+/// rows of ten (ten-frame style), each row split five-and-five
+/// with a wider gap, so 13 reads as "a full ten and 3 more"
+/// instead of one long string to count one by one. Counts of
+/// ten or fewer stay on one row; past twenty, more rows of ten.
+pub fn counting_dots(n: i64) -> String { counting_pictures(n, "●") }
+
+/// Same ten-frame grouping with a picture glyph (🍉 🍌 🐵 …)
+/// for early grades, where counting things beats counting dots.
+pub fn counting_pictures(n: i64, glyph: &str) -> String {
+    let mut rows = Vec::new();
+    let mut left = n.max(0);
+    while left > 0 {
+        let row = left.min(10);
+        let first = row.min(5);
+        let mut s = vec![glyph; first as usize].join(" ");
+        if row > 5 {
+            s.push_str("   ");
+            s.push_str(&vec![glyph; (row - 5) as usize].join(" "));
+        }
+        rows.push(s);
+        left -= row;
+    }
+    rows.join("\n")
+}
+
 /// Generate `count` fresh items for a skill. `words` is (word, level,
 /// kind, hint) rows from the words table.
 pub fn generate(
@@ -341,10 +702,105 @@ pub fn generate(
             (_, "count") => {
                 let max = p["max"].as_i64().unwrap_or(20);
                 let n = rng.gen_range(3..=max);
-                let dots = "● ".repeat(n as usize);
+                let (glyph, name) = counting_picture(
+                    p["picture"].as_str().unwrap_or("dots"));
+                let why = if n > 10 {
+                    format!("Each full row is ten. {} full row{} and {} more makes {n}.",
+                        n / 10, if n / 10 == 1 { "" } else { "s" }, n % 10)
+                } else {
+                    format!("Count them one by one: there are {n}.")
+                };
                 item(secret, skill, id, "choice",
-                    format!("How many dots?\n{dots}"), num_choices(n, &mut rng),
-                    n.to_string(), format!("Count them one by one: there are {n}."))
+                    format!("How many {name}?\n{}", counting_pictures(n, glyph)),
+                    num_choices(n, &mut rng), n.to_string(), why)
+            }
+            (_, "picture-add") => {
+                // Two picture groups, each ten-framed; count all.
+                let max = p["max"].as_i64().unwrap_or(10).clamp(3, 20);
+                let a = rng.gen_range(2..=max);
+                let b = rng.gen_range(2..=max);
+                let (glyph, name) = counting_picture(
+                    p["picture"].as_str().unwrap_or("apple"));
+                item(secret, skill, id, "choice",
+                    format!("How many {name} in all?\n{}\n+\n{}",
+                        counting_pictures(a, glyph),
+                        counting_pictures(b, glyph)),
+                    num_choices(a + b, &mut rng), (a + b).to_string(),
+                    format!("{a} and {b} more makes {}.", a + b))
+            }
+            ("dice", _) => {
+                // Worksheet dice: read the faces, then count/add.
+                let mode = p["mode"].as_str().unwrap_or("add");
+                let sides = if p["sides"].as_i64() == Some(10) { 10 } else { 6 };
+                let mut dice = p["dice"].as_i64().unwrap_or(2).clamp(1, 3);
+                if mode != "total" && dice < 2 { dice = 2; }
+                let values: Vec<i64> = (0..dice)
+                    .map(|_| rng.gen_range(1..=sides)).collect();
+                let total: i64 = values.iter().sum();
+                let faces = values.iter().map(|v| v.to_string())
+                    .collect::<Vec<_>>().join(" + ");
+                let (prompt, answer, why) = match mode {
+                    "missing" => {
+                        let known = values[0];
+                        (format!("Read the dice. {known} + ___ = {total}. What number is missing?"),
+                         total - known,
+                         format!("The dice show {faces} = {total}, so {known} needs {} more.",
+                                 total - known))
+                    }
+                    "total" => (
+                        "How many dots on the dice in total?".to_string(),
+                        total,
+                        format!("The dice show {faces}, which makes {total}.")),
+                    _ => (
+                        format!("Add the dice: {} = ?",
+                            vec!["___"; values.len()].join(" + ")),
+                        total,
+                        format!("The dice show {faces} = {total}.")),
+                };
+                let mut it = item(secret, skill, id, "choice", prompt,
+                    num_choices(answer, &mut rng), answer.to_string(), why);
+                it.figure = serde_json::json!({
+                    "shape": "dice", "values": values, "sides": sides,
+                }).to_string();
+                it
+            }
+            ("sort-columns", _) => {
+                let (cols, picked, prompt) = sort_bank(
+                    p["category"].as_str().unwrap_or("short-long-e"),
+                    p["level"].as_i64().unwrap_or(skill.grade),
+                    &mut rng,
+                    p["count"].as_i64().unwrap_or(8).clamp(4, 10) as usize);
+                let answer: serde_json::Map<String, serde_json::Value> = picked.iter()
+                    .map(|(item, col)| (item.clone(),
+                        serde_json::Value::String(col.clone()))).collect();
+                let mut it = item(secret, skill, id, "sort-columns", prompt,
+                    vec![], serde_json::Value::Object(answer).to_string(),
+                    "Each item belongs in its column.".into());
+                it.left = picked.iter().map(|(item, _)| item.clone()).collect();
+                it.right = cols;
+                it
+            }
+            ("punctuation", _) => {
+                let level = p["level"].as_i64().unwrap_or(skill.grade).clamp(1, 6);
+                let mode = p["mode"].as_str().unwrap_or("mixed");
+                let pool: Vec<_> = PUNCTUATION.iter()
+                    .filter(|(l, m, ..)| *l <= level && (mode == "mixed" || *m == mode))
+                    .collect();
+                let (_, _, prompt, answer, choices, why) =
+                    pool[rng.gen_range(0..pool.len())];
+                let mut ch: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+                shuffle(&mut ch, &mut rng);
+                item(secret, skill, id, "choice", prompt.to_string(), ch,
+                     answer.to_string(), why.to_string())
+            }
+            ("word-problem", _) => {
+                let level = p["level"].as_i64().unwrap_or(skill.grade).clamp(1, 6);
+                let (prompt, answer, why) = word_problem(
+                    &mut rng, level,
+                    p["operation"].as_str().unwrap_or("mixed"),
+                    p["steps"].as_i64().unwrap_or(1));
+                item(secret, skill, id, "entry-number", prompt, vec![],
+                     answer.to_string(), why)
             }
             (_, "bond") => {
                 let total = p["total"].as_i64().unwrap_or(10);
@@ -358,7 +814,7 @@ pub fn generate(
                 let a = rng.gen_range(2..max - 1);
                 let b = rng.gen_range(2..=(max - a));
                 item(secret, skill, id, "choice",
-                    format!("{a} + {b} = ?"), num_choices(a + b, &mut rng),
+                    arith_prompt(p, a, "+", b), num_choices(a + b, &mut rng),
                     (a + b).to_string(),
                     format!("Start at {a} and count on {b}: you land on {}.", a + b))
             }
@@ -367,7 +823,7 @@ pub fn generate(
                 let a = rng.gen_range(5..=max);
                 let b = rng.gen_range(1..a);
                 item(secret, skill, id, "entry-number",
-                    format!("{a} − {b} = ?"), vec![], (a - b).to_string(),
+                    arith_prompt(p, a, "−", b), vec![], (a - b).to_string(),
                     format!("{b} + {} = {a}, so {a} − {b} = {}.", a - b, a - b))
             }
             (_, "compare") => {
@@ -401,7 +857,7 @@ pub fn generate(
                 let a = rng.gen_range(23..=89);
                 let b = rng.gen_range(14..=79);
                 item(secret, skill, id, "entry-number",
-                    format!("{a} + {b} = ?"), vec![], (a + b).to_string(),
+                    arith_prompt(p, a, "+", b), vec![], (a + b).to_string(),
                     format!("Add the tens ({} + {}), add the ones ({} + {}), then put them together: {}.",
                         a / 10 * 10, b / 10 * 10, a % 10, b % 10, a + b))
             }
@@ -409,7 +865,7 @@ pub fn generate(
                 let a = rng.gen_range(45..=98);
                 let b = rng.gen_range(12..a - 5);
                 item(secret, skill, id, "entry-number",
-                    format!("{a} − {b} = ?"), vec![], (a - b).to_string(),
+                    arith_prompt(p, a, "−", b), vec![], (a - b).to_string(),
                     format!("Take away {} tens, then {} ones: {a} − {b} = {}.", b / 10, b % 10, a - b))
             }
             (_, "round10") => {
@@ -428,7 +884,7 @@ pub fn generate(
                 let b = rng.gen_range(2..=10);
                 let kind = skill.template.as_str();
                 item(secret, skill, id, kind,
-                    format!("{a} × {b} = ?"),
+                    arith_prompt(p, a.max(b), "×", a.min(b)),
                     if kind == "choice" { num_choices(a * b, &mut rng) } else { vec![] },
                     (a * b).to_string(),
                     format!("{a} × {b} is {b} groups of {a}: skip-count by {a}, {b} times, to {}.", a * b))
@@ -437,7 +893,7 @@ pub fn generate(
                 let b = rng.gen_range(2..=10);
                 let q = rng.gen_range(2..=10);
                 item(secret, skill, id, "entry-number",
-                    format!("{} ÷ {b} = ?", b * q), vec![], q.to_string(),
+                    if p["format"].as_str() == Some("vertical") { long_division_prompt(b * q, b) } else { format!("{} ÷ {b} = ?", b * q) }, vec![], q.to_string(),
                     format!("Think of the times table: {b} × {q} = {}, so {} ÷ {b} = {q}.", b * q, b * q))
             }
             (_, "fraction") => {
@@ -1064,16 +1520,62 @@ pub fn templates() -> Vec<TemplateDef> {
         "Which word list level to draw from.");
     let t = |id, activity, op, label, description, subject_hint, fields| TemplateDef {
         id, version: "1.0.0", activity, op, label, description, subject_hint, fields };
-    vec![
-        t("choice-count", "choice", "count", "Counting dots (choice)",
-          "Count the dots, pick the number.", "mathematics", vec![max(20, 100)]),
+    let fmt = || ParamField { key: "format", label: "Format", kind: "enum",
+        default: serde_json::json!("horizontal"), min: None, max: None,
+        options: &["horizontal", "vertical"],
+        help: "Horizontal a + b, or vertical column with rule line." };
+    let mut all = vec![
+        t("choice-count", "choice", "count", "Counting dots/pictures (choice)",
+          "Count the dots or pictures, pick the number. They group in rows of ten (five-and-five), so tens are visible.",
+          "mathematics", vec![max(20, 100),
+            ParamField { key: "picture", label: "Count what", kind: "enum",
+                default: serde_json::json!("dots"), min: None, max: None,
+                options: &["dots", "watermelon", "banana", "monkey", "apple",
+                           "star", "dog", "cat", "fish", "flower", "rocket", "balloon"],
+                help: "Dots, or a picture set for early grades." }]),
+        t("choice-picture-add", "choice", "picture-add", "Picture addition (choice)",
+          "Two picture groups, each in rows of ten; how many in all?",
+          "mathematics", vec![max(10, 20),
+            ParamField { key: "picture", label: "Count what", kind: "enum",
+                default: serde_json::json!("apple"), min: None, max: None,
+                options: &["dots", "watermelon", "banana", "monkey", "apple",
+                           "star", "dog", "cat", "fish", "flower", "rocket", "balloon"],
+                help: "Picture set for both groups." }]),
+        t("dice-add", "dice", "", "Dice: count and add (choice)",
+          "Read the dice faces: count the total, add the dice, or find the missing addend.",
+          "mathematics", vec![
+            int_field("dice", "Dice", 2, 1, 3, "How many dice to roll."),
+            int_field("sides", "Sides per die", 6, 6, 10,
+                "6 for ordinary dice, 10 for ten-sided."),
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("add"), min: None, max: None,
+                options: &["total", "add", "missing"],
+                help: "Count total, addition equation, or missing addend." }]),
+        t("punctuation", "punctuation", "", "Punctuation (choice)",
+          "Choose the correct mark, fix the sentence, or tap where the comma goes.",
+          "language", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("mixed"), min: None, max: None,
+                options: &["mixed", "choose", "fix", "comma"],
+                help: "Choose a mark, fix the sentence, or comma placement." },
+            int_field("level", "Level", 2, 1, 6, "Grade-scaled bank.")]),
+        t("word-problems", "word-problem", "", "Word problems (type)",
+          "Generated story problems: Canadian contexts, loonies, money and time, one or two steps.",
+          "mathematics", vec![
+            ParamField { key: "operation", label: "Operation", kind: "enum",
+                default: serde_json::json!("mixed"), min: None, max: None,
+                options: &["mixed", "add", "sub", "mul", "div", "money", "time"],
+                help: "Which operation the story needs." },
+            int_field("steps", "Steps", 1, 1, 2, "One-step or two-step stories."),
+            int_field("level", "Reading/number level", 2, 1, 6,
+                "Grade-scaled number size and sentence length.")]),
         t("entry-bond", "entry-number", "bond", "Number bonds (type)",
           "a + ___ = total.", "mathematics",
           vec![int_field("total", "Bond total", 10, 3, 1000, "The whole the parts make.")]),
         t("choice-add", "choice", "add", "Addition (choice)",
-          "a + b within a bound, pick the answer.", "mathematics", vec![max(20, 10000)]),
+          "a + b within a bound, pick the answer.", "mathematics", vec![max(20, 10000), fmt()]),
         t("entry-sub", "entry-number", "sub", "Subtraction (type)",
-          "a − b within a bound, type the answer.", "mathematics", vec![max(20, 10000)]),
+          "a − b within a bound, type the answer.", "mathematics", vec![max(20, 10000), fmt()]),
         t("choice-compare", "choice", "compare", "Which is bigger (choice)",
           "Compare two numbers.", "mathematics", vec![max(100, 100000)]),
         t("choice-place", "choice", "place", "Place value (choice)",
@@ -1087,23 +1589,23 @@ pub fn templates() -> Vec<TemplateDef> {
         t("entry-skip", "entry-number", "skip", "Skip counting (type)",
           "Continue the skip-count sequence.", "mathematics", vec![]),
         t("entry-add2", "entry-number", "add2", "Two-digit addition (type)",
-          "Two-digit + two-digit.", "mathematics", vec![]),
+          "Two-digit + two-digit.", "mathematics", vec![fmt()]),
         t("entry-sub2", "entry-number", "sub2", "Two-digit subtraction (type)",
-          "Two-digit − smaller.", "mathematics", vec![]),
+          "Two-digit − smaller.", "mathematics", vec![fmt()]),
         t("choice-round10", "choice", "round10", "Round to nearest ten (choice)",
           "Rounding with number-line sense.", "mathematics", vec![]),
         t("choice-mul", "choice", "mul", "Times tables (choice)",
           "Multiplication facts, pick the answer.", "mathematics", vec![
             ParamField { key: "tables", label: "Tables", kind: "int-list",
                 default: serde_json::json!([2, 5, 10]), min: Some(1), max: Some(12),
-                options: &[], help: "Comma-separated, e.g. 2, 5, 10." }]),
+                options: &[], help: "Comma-separated, e.g. 2, 5, 10." }, fmt()]),
         t("entry-mul", "entry-number", "mul", "Times tables (type)",
           "Multiplication facts, type the answer.", "mathematics", vec![
             ParamField { key: "tables", label: "Tables", kind: "int-list",
                 default: serde_json::json!([3, 4, 6, 7, 8, 9]), min: Some(1), max: Some(12),
-                options: &[], help: "Comma-separated, e.g. 3, 4, 6, 7, 8, 9." }]),
+                options: &[], help: "Comma-separated, e.g. 3, 4, 6, 7, 8, 9." }, fmt()]),
         t("entry-div", "entry-number", "div", "Division facts (type)",
-          "Inverse of the times tables.", "mathematics", vec![]),
+          "Inverse of the times tables. Vertical shows the long-division bracket.", "mathematics", vec![fmt()]),
         t("choice-fraction", "choice", "fraction", "Parts of a whole (choice)",
           "Half / quarter / third of a quantity.", "mathematics", vec![]),
         t("choice-money", "choice", "money", "Coins (choice)",
@@ -1120,6 +1622,18 @@ pub fn templates() -> Vec<TemplateDef> {
           "Tap-to-pair opposites.", "language", vec![]),
         t("match-vocab", "match", "vocab", "Word meanings match",
           "Vocab words matched to their hints.", "language", vec![]),
+        t("sort-columns", "sort-columns", "", "Sort into columns",
+          "Drag or tap words/pictures into columns: phonics, parts of speech, odd/even, living/non-living, province/territory, or sort a sentence's words.",
+          "language", vec![
+            ParamField { key: "category", label: "Category", kind: "enum",
+                default: serde_json::json!("short-long-e"), min: None, max: None,
+                options: &["short-long-e", "short-long-a", "noun-verb",
+                           "adjective-adverb", "sentence", "odd-even",
+                           "living-nonliving", "province-territory"],
+                help: "What the columns are." },
+            int_field("count", "Items", 8, 4, 10, "How many items to sort."),
+            int_field("level", "Sentence level", 3, 1, 6,
+                "Sentence mode only: grade-scaled sentences.")]),
         t("choice-sentence", "choice", "sentence", "Finish the sentence (choice)",
           "Missing word that makes sense.", "language", vec![]),
         t("choice-plural", "choice", "plural", "Plurals (choice)",
@@ -1218,7 +1732,10 @@ pub fn templates() -> Vec<TemplateDef> {
                 options: &["provinces", "capitals"],
                 help: "Province/territory names, or capitals onto their region." },
           ]),
-    ]
+    ];
+    // 1.0.1: counting dots group in rows of ten (presentation).
+    all[0].version = "1.0.1";
+    all
 }
 
 pub fn template_for(activity: &str, params: &serde_json::Value) -> Option<TemplateDef> {
@@ -1323,7 +1840,7 @@ pub fn preview(secret: &str, skill: &Skill, count: usize,
         if let Some(obj) = v.as_object_mut() {
             obj.remove("token");
             let answer = p.as_ref().map(|p| {
-                if p.kind == "match" || p.kind == "map-label" || p.kind == "map-colour" {
+                if p.kind == "match" || p.kind == "map-label" || p.kind == "map-colour" || p.kind == "sort-columns" {
                     serde_json::from_str::<serde_json::Value>(&p.answer)
                         .map(|m| m.as_object().map(|o| o.iter()
                             .map(|(k, val)| format!("{k} → {}", val.as_str().unwrap_or("")))
@@ -1456,6 +1973,186 @@ mod tests {
         assert!(ok && why.contains("4 of 4"), "{why}");
         let (ok, why, _) = grade("secret", &it.token, "{}").unwrap();
         assert!(!ok && why.contains("0 of 4"), "{why}");
+    }
+
+    #[test]
+    fn counting_dots_group_in_tens() {
+        // Ten or fewer: one row, five-and-five gap.
+        assert_eq!(counting_dots(3), "● ● ●");
+        assert_eq!(counting_dots(7), "● ● ● ● ●   ● ●");
+        assert_eq!(counting_dots(10), "● ● ● ● ●   ● ● ● ● ●");
+        // Past ten: full row of ten, remainder on the next row.
+        let d13 = counting_dots(13);
+        let rows: Vec<&str> = d13.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].matches('●').count(), 10);
+        assert_eq!(rows[1], "● ● ●");
+        // Past twenty: rows of ten keep stacking.
+        let d27 = counting_dots(27);
+        let rows: Vec<&str> = d27.lines().collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].matches('●').count(), 10);
+        assert_eq!(rows[1].matches('●').count(), 10);
+        assert_eq!(rows[2].matches('●').count(), 7);
+        // Dot count always equals the number asked.
+        for n in 0..=100 {
+            assert_eq!(counting_dots(n).matches('●').count(), n as usize);
+        }
+        // Generated/preview prompts carry the grouped rows.
+        let items = generate("secret", &skill("choice", "count"), 20, &[]);
+        for it in &items {
+            let n: i64 = it.prompt.lines().skip(1)
+                .map(|l| l.matches('●').count() as i64).sum();
+            assert!((3..=20).contains(&n));
+            if n > 10 {
+                assert_eq!(it.prompt.lines().count(), 3, "{}", it.prompt);
+            }
+        }
+    }
+
+    #[test]
+    fn dice_and_picture_templates() {
+        // Pictures keep the ten-frame grouping.
+        let p = counting_pictures(13, "🍉");
+        let rows: Vec<&str> = p.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].matches("🍉").count(), 10);
+        assert_eq!(rows[1].matches("🍉").count(), 3);
+        assert_eq!(counting_picture("monkey").0, "🐵");
+        assert_eq!(counting_picture("nope").0, "●");
+
+        // Dice: figure carries faces, answer matches the mode.
+        for (mode, dice, sides) in [("total", 1, 6), ("add", 2, 6),
+                                    ("missing", 2, 6), ("add", 3, 6),
+                                    ("add", 2, 10), ("missing", 1, 6)] {
+            let sk = Skill { slug: "d".into(), name: "D".into(),
+                subject: "mathematics".into(), strand: "B".into(), grade: 2,
+                expectation: "B2".into(), template: "dice".into(),
+                template_version: "1.0.0".into(),
+                params: serde_json::json!({"mode": mode, "dice": dice, "sides": sides}),
+                prereqs: vec![] };
+            for it in generate("secret", &sk, 10, &[]) {
+                let fig: serde_json::Value = serde_json::from_str(&it.figure).unwrap();
+                assert_eq!(fig["shape"], "dice");
+                let values: Vec<i64> = fig["values"].as_array().unwrap()
+                    .iter().map(|v| v.as_i64().unwrap()).collect();
+                assert!(values.iter().all(|v| (1..=sides).contains(v)));
+                if mode != "total" { assert!(values.len() >= 2); }
+                let total: i64 = values.iter().sum();
+                let answer = if mode == "missing" { total - values[0] } else { total };
+                assert!(grade("secret", &it.token, &answer.to_string()).unwrap().0,
+                    "{mode} {values:?}");
+                assert!(it.choices.contains(&answer.to_string()));
+            }
+            // Preview carries the same figure, no token.
+            let pv = preview("secret", &sk, 2, &[]);
+            assert!(pv[0]["figure"].as_str().unwrap().contains("dice"));
+            assert!(pv[0].get("token").is_none());
+        }
+        // Registry knows both new templates; params validate.
+        assert!(validate_params("dice",
+            &serde_json::json!({"dice": 2, "sides": 10, "mode": "missing"})).is_ok());
+        assert!(validate_params("dice",
+            &serde_json::json!({"dice": 9})).is_err());
+        assert!(validate_params("choice",
+            &serde_json::json!({"op": "count", "picture": "watermelon"})).is_ok());
+        assert!(validate_params("choice",
+            &serde_json::json!({"op": "picture-add", "picture": "star"})).is_ok());
+    }
+
+    #[test]
+    fn vertical_format_and_word_problems() {
+        // Place values align, operator left, rule line under.
+        assert_eq!(vertical_prompt(47, "+", 5), "  47\n+  5\n────");
+        assert_eq!(vertical_prompt(123, "−", 45), "  123\n−  45\n─────");
+        let ld = long_division_prompt(96, 4);
+        assert!(ld.contains("4 ) 96") && ld.contains('─'), "{ld}");
+        // Generated vertical items carry the rule line; horizontal don't.
+        let mut sk = skill("entry-number", "add2");
+        sk.params = serde_json::json!({"op": "add2", "format": "vertical"});
+        for it in generate("secret", &sk, 5, &[]) {
+            assert!(it.prompt.contains('─') && it.prompt.contains('+'));
+        }
+        sk.params = serde_json::json!({"op": "add2"});
+        for it in generate("secret", &sk, 5, &[]) {
+            assert!(it.prompt.ends_with("= ?") && !it.prompt.contains('─'));
+        }
+        assert!(validate_params("entry-number",
+            &serde_json::json!({"op": "div", "format": "vertical"})).is_ok());
+        assert!(validate_params("entry-number",
+            &serde_json::json!({"op": "div", "format": "diagonal"})).is_err());
+
+        // Word problems: every op/steps/level grades its answer,
+        // prompt names the unit, answers never negative.
+        for op in ["add", "sub", "mul", "div", "money", "time", "mixed"] {
+            for steps in [1, 2] {
+                let sk = Skill { slug: "w".into(), name: "W".into(),
+                    subject: "mathematics".into(), strand: "B".into(), grade: 3,
+                    expectation: "B2".into(), template: "word-problem".into(),
+                    template_version: "1.0.0".into(),
+                    params: serde_json::json!({"operation": op, "steps": steps, "level": 3}),
+                    prereqs: vec![] };
+                for it in generate("secret", &sk, 10, &[]) {
+                    assert!(it.prompt.contains("Answer in"), "{}", it.prompt);
+                    let ans: i64 = verify("secret", &it.token).unwrap()
+                        .answer.parse().unwrap();
+                    assert!(ans >= 0, "{}", it.prompt);
+                    assert!(grade("secret", &it.token, &ans.to_string()).unwrap().0);
+                }
+            }
+        }
+        assert!(validate_params("word-problem",
+            &serde_json::json!({"operation": "money", "steps": 2, "level": 6})).is_ok());
+    }
+
+    #[test]
+    fn sort_columns_and_punctuation() {
+        for cat in ["short-long-e", "short-long-a", "noun-verb",
+                    "adjective-adverb", "odd-even", "living-nonliving",
+                    "province-territory", "sentence"] {
+            let sk = Skill { slug: "s".into(), name: "S".into(),
+                subject: "language".into(), strand: "B".into(), grade: 3,
+                expectation: "".into(), template: "sort-columns".into(),
+                template_version: "1.0.0".into(),
+                params: serde_json::json!({"category": cat, "count": 8, "level": 6}),
+                prereqs: vec![] };
+            for it in generate("secret", &sk, 5, &[]) {
+                assert_eq!(it.kind, "sort-columns");
+                assert!(it.right.len() >= 2, "{cat}");
+                if cat == "sentence" { assert_eq!(it.right.len(), 5); }
+                let want: serde_json::Value = serde_json::from_str(
+                    &verify("secret", &it.token).unwrap().answer).unwrap();
+                // Every item has a column; both columns represented.
+                assert_eq!(want.as_object().unwrap().len(), it.left.len());
+                let cols: std::collections::HashSet<&str> = want.as_object()
+                    .unwrap().values().map(|v| v.as_str().unwrap()).collect();
+                assert!(cols.len() >= 2, "{cat}");
+                // Perfect sort grades correct with per-item score.
+                let (ok, why, _) = grade("secret", &it.token, &want.to_string()).unwrap();
+                assert!(ok && why.contains("right"), "{cat}: {why}");
+                let (ok, _, _) = grade("secret", &it.token, "{}").unwrap();
+                assert!(!ok);
+            }
+            let pv = preview("secret", &sk, 1, &[]);
+            assert!(pv[0].get("token").is_none());
+        }
+        for mode in ["choose", "fix", "comma", "mixed"] {
+            let sk = Skill { slug: "p".into(), name: "P".into(),
+                subject: "language".into(), strand: "D".into(), grade: 3,
+                expectation: "D2".into(), template: "punctuation".into(),
+                template_version: "1.0.0".into(),
+                params: serde_json::json!({"mode": mode, "level": 6}),
+                prereqs: vec![] };
+            for it in generate("secret", &sk, 10, &[]) {
+                let ans = verify("secret", &it.token).unwrap().answer;
+                assert!(it.choices.contains(&ans), "{mode}: {ans}");
+                assert!(grade("secret", &it.token, &ans).unwrap().0);
+            }
+        }
+        assert!(validate_params("sort-columns",
+            &serde_json::json!({"category": "sentence", "level": 6})).is_ok());
+        assert!(validate_params("punctuation",
+            &serde_json::json!({"mode": "comma", "level": 3})).is_ok());
     }
 
     #[test]

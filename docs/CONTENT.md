@@ -37,8 +37,8 @@ for the adult. If preview looks wrong, the set is wrong.
 
 ## Template version lifecycle (WordPress-plugin-like)
 
-- Every registry entry carries a version; today everything is
-  `1.0.0`.
+- Every registry entry carries a version; most are `1.0.0`
+  (`choice-count` is `1.0.1`: dots group in rows of ten).
 - When generator behaviour or a parameter's meaning changes,
   bump the version: patch for wording, minor for compatible
   additions, major for changed meaning.
@@ -122,6 +122,34 @@ questions (grades 1-9 starter skills). Discussion,
 observation and fieldwork expectations are not quiz-shaped;
 the app practises the parts that are, and teachers observe
 the rest.
+
+Early counting groups in rows of ten (ten-frame style,
+five-and-five gap) so tens are visible instead of one long
+string: `choice-count` counts dots or a picture set
+(watermelon slices, bananas, monkey faces, apples, stars,
+dogs, … via the `picture` parameter), and
+`choice-picture-add` adds two picture groups. `dice-add`
+is the worksheet dice: 1-3 SVG dice with proper pip faces
+(d6 default, d10 optional), modes count-total, addition
+equation, and missing addend; seeded grades 1-3.
+Arithmetic templates take `format: horizontal|vertical`:
+vertical stacks operands with place values aligned,
+operator at the left, rule line under (long-division
+bracket for division), rendered monospace; seeded
+grades 2-5. `word-problems` generates story problems
+(Canadian names/contexts, loonies/toonies, hockey, arena
+hot chocolate) across add/sub/mul/div/money/time, one or
+two steps, level 1-6 scaling number size and reading
+load, free-entry answer with the unit named in the
+prompt; seeded grades 1-6. `sort-columns` drags or
+tap-places words/pictures into 2-3 columns (short/long
+vowel, noun/verb, adjective/adverb, odd/even,
+living/non-living, province/territory) with per-item
+scoring; sentence mode sorts a sentence's words into
+noun/verb/adjective/adverb/other, grades 2-6.
+`punctuation` modes: choose the correct mark, fix the
+sentence (capitalization, end mark, commas,
+apostrophes), tap where the comma goes; seeded 1-6.
 
 Map template kinds (v1.0.0, simplified own-shape Canada SVG,
 no external tiles): `map-pin` (place a pin on a province,

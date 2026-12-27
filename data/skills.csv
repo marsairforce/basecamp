@@ -8,6 +8,41 @@ compare-numbers,Which number is bigger?,mathematics,B. Number,2,B1 Number sense,
 place-value-100,Tens and ones,mathematics,B. Number,2,B1 Number sense,choice,"{""op"":""place"",""max"":99}",count-to-20
 number-line-100,Number line to 100,mathematics,B. Number,2,B1 Number sense,number-line,"{""min"":0,""max"":100,""step"":5}",count-to-20
 skip-count,Skip counting,mathematics,B. Number,2,B1 Number sense,entry-number,"{""op"":""skip""}",count-to-20
+count-watermelon,Counting watermelon slices,mathematics,B. Number,1,B1 Number sense,choice,"{""op"":""count"",""max"":10,""picture"":""watermelon""}",
+count-monkeys,Counting monkey faces,mathematics,B. Number,1,B1 Number sense,choice,"{""op"":""count"",""max"":20,""picture"":""monkey""}",count-watermelon
+count-bananas,Counting bananas in tens,mathematics,B. Number,2,B1 Number sense,choice,"{""op"":""count"",""max"":30,""picture"":""banana""}",count-monkeys
+picture-add-apples,Picture addition with apples,mathematics,B. Number,1,B2 Operations,choice,"{""op"":""picture-add"",""max"":5,""picture"":""apple""}",count-watermelon
+picture-add-stars,Picture addition with stars,mathematics,B. Number,2,B2 Operations,choice,"{""op"":""picture-add"",""max"":10,""picture"":""star""}",picture-add-apples
+dice-count-one,Reading one die,mathematics,B. Number,1,B1 Number sense,dice,"{""dice"":1,""sides"":6,""mode"":""total""}",count-watermelon
+dice-add-two,Adding two dice,mathematics,B. Number,1,B2 Operations,dice,"{""dice"":2,""sides"":6,""mode"":""add""}",dice-count-one
+dice-missing,Dice missing addend,mathematics,B. Number,2,B2 Operations,dice,"{""dice"":2,""sides"":6,""mode"":""missing""}",dice-add-two|number-bonds-10
+dice-add-three,Adding three dice,mathematics,B. Number,3,B2 Operations,dice,"{""dice"":3,""sides"":6,""mode"":""add""}",dice-add-two
+dice-add-d10,Ten-sided dice addition,mathematics,B. Number,3,B2 Operations,dice,"{""dice"":2,""sides"":10,""mode"":""add""}",dice-add-two
+vertical-add-2digit,Vertical addition two-digit,mathematics,B. Number,2,B2 Operations,entry-number,"{""op"":""add2"",""format"":""vertical""}",add-within-20
+vertical-sub-2digit,Vertical subtraction two-digit,mathematics,B. Number,3,B2 Operations,entry-number,"{""op"":""sub2"",""format"":""vertical""}",vertical-add-2digit
+vertical-mul,Vertical multiplication,mathematics,B. Number,4,B2 Operations,entry-number,"{""op"":""mul"",""tables"":[3,4,6,7,8,9],""format"":""vertical""}",multiply-2-5-10
+vertical-div,Long division bracket,mathematics,B. Number,5,B2 Operations,entry-number,"{""op"":""div"",""format"":""vertical""}",divide-facts
+word-add-1,Word problems adding,mathematics,B. Number,1,B2 Operations,word-problem,"{""operation"":""add"",""steps"":1,""level"":1}",picture-add-apples
+word-sub-2,Word problems taking away,mathematics,B. Number,2,B2 Operations,word-problem,"{""operation"":""sub"",""steps"":1,""level"":2}",word-add-1
+word-money-3,Word problems with loonies,mathematics,F. Financial Literacy,3,F1 Money concepts,word-problem,"{""operation"":""money"",""steps"":1,""level"":3}",money-coins
+word-mul-div-4,Word problems groups and sharing,mathematics,B. Number,4,B2 Operations,word-problem,"{""operation"":""mixed"",""steps"":1,""level"":4}",multiply-10x10
+word-two-step-5,Two-step word problems,mathematics,B. Number,5,B2 Operations,word-problem,"{""operation"":""mixed"",""steps"":2,""level"":5}",word-mul-div-4
+word-time-money-6,Word problems time and money,mathematics,F. Financial Literacy,6,F1 Money concepts,word-problem,"{""operation"":""mixed"",""steps"":2,""level"":6}",word-two-step-5
+sort-short-long-e,Sort short e and long e,language,B. Foundations of Language,1,B2 Language foundations for reading,sort-columns,"{""category"":""short-long-e"",""count"":8}",initial-sounds
+sort-short-long-a,Sort short a and long a,language,B. Foundations of Language,2,B2 Language foundations for reading,sort-columns,"{""category"":""short-long-a"",""count"":8}",sort-short-long-e
+sort-noun-verb,Sort nouns and verbs,language,D. Composition,2,D2 Grammar,sort-columns,"{""category"":""noun-verb"",""count"":8}",sight-words-2
+sort-sentence-3,Sort the sentence words,language,D. Composition,3,D2 Grammar,sort-columns,"{""category"":""sentence"",""level"":3}",sort-noun-verb
+sort-adjective-adverb,Sort adjectives and adverbs,language,D. Composition,4,D2 Grammar,sort-columns,"{""category"":""adjective-adverb"",""count"":8}",sort-sentence-3
+sort-sentence-6,Sort the sentence words advanced,language,D. Composition,6,D2 Grammar,sort-columns,"{""category"":""sentence"",""level"":6}",sort-adjective-adverb
+sort-odd-even,Sort odd and even numbers,mathematics,B. Number,2,B1 Number sense,sort-columns,"{""category"":""odd-even"",""count"":8}",count-to-20
+sort-living,Sort living and non-living,science,B. Life Systems,1,B2 Living things,sort-columns,"{""category"":""living-nonliving"",""count"":8}",
+sort-province-territory,Sort provinces and territories,social-studies,B. People and Environments,4,B2 Canada,sort-columns,"{""category"":""province-territory"",""count"":8}",
+punctuation-1,End marks period question exclamation,language,D. Composition,1,D2 Conventions,punctuation,"{""mode"":""choose"",""level"":1}",initial-sounds
+punctuation-2,Capital letters and end marks,language,D. Composition,2,D2 Conventions,punctuation,"{""mode"":""mixed"",""level"":2}",punctuation-1
+punctuation-3,Commas and apostrophes,language,D. Composition,3,D2 Conventions,punctuation,"{""mode"":""mixed"",""level"":3}",punctuation-2
+punctuation-4,Speech marks and commas,language,D. Composition,4,D2 Conventions,punctuation,"{""mode"":""mixed"",""level"":4}",punctuation-3
+punctuation-5,Possessives and colons,language,D. Composition,5,D2 Conventions,punctuation,"{""mode"":""mixed"",""level"":5}",punctuation-4
+punctuation-6,Semicolons and dashes,language,D. Composition,6,D2 Conventions,punctuation,"{""mode"":""mixed"",""level"":6}",punctuation-5
 add-2digit,Adding two-digit numbers,mathematics,B. Number,3,B2 Operations,entry-number,"{""op"":""add2""}",place-value-100|add-within-20
 subtract-2digit,Subtracting two-digit numbers,mathematics,B. Number,3,B2 Operations,entry-number,"{""op"":""sub2""}",place-value-100|subtract-within-20
 round-10,Rounding to the nearest ten,mathematics,B. Number,3,B1 Number sense,choice,"{""op"":""round10""}",place-value-100|number-line-100
