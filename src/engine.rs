@@ -12,6 +12,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+fn default_template_version() -> String { "1.0.0".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
     pub slug: String,
@@ -21,6 +23,8 @@ pub struct Skill {
     pub grade: i64,
     pub expectation: String,
     pub template: String,
+    #[serde(default = "default_template_version")]
+    pub template_version: String,
     pub params: serde_json::Value,
     pub prereqs: Vec<String>,
 }
@@ -528,6 +532,238 @@ pub fn streak(days: &[i64], today: i64) -> i64 {
     count
 }
 
+// ---------- template registry: the content model ----------
+//
+// A TEMPLATE is code: an activity type (how the student answers:
+// choice buttons, free entry, matching, number line, typing)
+// plus a generator (how fresh questions are made) plus a typed
+// parameter schema. A SKILL is data: one template instance with
+// parameter values and curriculum metadata (subject, strand,
+// nominal grade, expectation, prerequisites). Adding a skill is
+// a form; adding a template kind is a code change here plus a
+// generator arm in `generate`. See docs/CONTENT.md.
+//
+// The registry is explicit so the Content UI builds its forms
+// from the schema — no hand-written form per generator, and the
+// server validates against the same schema the form came from.
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParamField {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// "int" | "int-list" | "enum"
+    pub kind: &'static str,
+    pub default: serde_json::Value,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub options: &'static [&'static str],
+    pub help: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TemplateDef {
+    /// Stable id, e.g. "choice-add". Stored on a skill as
+    /// template=activity + params.op=generator (seed CSV shape).
+    pub id: &'static str,
+    /// Semver-ish registry version. Bump when generator
+    /// behaviour or parameter meaning changes; skills authored
+    /// against an older version flag needs-review, never break.
+    pub version: &'static str,
+    pub activity: &'static str,
+    pub op: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub subject_hint: &'static str,
+    pub fields: Vec<ParamField>,
+}
+
+fn int_field(key: &'static str, label: &'static str, default: i64,
+             min: i64, max: i64, help: &'static str) -> ParamField {
+    ParamField { key, label, kind: "int", default: serde_json::json!(default),
+        min: Some(min), max: Some(max), options: &[], help }
+}
+
+pub fn templates() -> Vec<TemplateDef> {
+    let max = |d: i64, hi: i64| int_field("max", "Largest number", d, 5, hi,
+        "Questions stay within this bound.");
+    let level = || int_field("level", "Word level", 1, 1, 12,
+        "Which word list level to draw from.");
+    let t = |id, activity, op, label, description, subject_hint, fields| TemplateDef {
+        id, version: "1.0.0", activity, op, label, description, subject_hint, fields };
+    vec![
+        t("choice-count", "choice", "count", "Counting dots (choice)",
+          "Count the dots, pick the number.", "mathematics", vec![max(20, 100)]),
+        t("entry-bond", "entry-number", "bond", "Number bonds (type)",
+          "a + ___ = total.", "mathematics",
+          vec![int_field("total", "Bond total", 10, 3, 1000, "The whole the parts make.")]),
+        t("choice-add", "choice", "add", "Addition (choice)",
+          "a + b within a bound, pick the answer.", "mathematics", vec![max(20, 10000)]),
+        t("entry-sub", "entry-number", "sub", "Subtraction (type)",
+          "a − b within a bound, type the answer.", "mathematics", vec![max(20, 10000)]),
+        t("choice-compare", "choice", "compare", "Which is bigger (choice)",
+          "Compare two numbers.", "mathematics", vec![max(100, 100000)]),
+        t("choice-place", "choice", "place", "Place value (choice)",
+          "Digit in the tens place.", "mathematics", vec![max(99, 99)]),
+        t("number-line", "number-line", "", "Number line (slider)",
+          "Place the marker on the target.", "mathematics", vec![
+            int_field("min", "Line starts at", 0, 0, 100000, ""),
+            int_field("max", "Line ends at", 100, 10, 1000000, ""),
+            int_field("step", "Step", 5, 1, 10000, "Slider granularity; tolerance is half a step."),
+        ]),
+        t("entry-skip", "entry-number", "skip", "Skip counting (type)",
+          "Continue the skip-count sequence.", "mathematics", vec![]),
+        t("entry-add2", "entry-number", "add2", "Two-digit addition (type)",
+          "Two-digit + two-digit.", "mathematics", vec![]),
+        t("entry-sub2", "entry-number", "sub2", "Two-digit subtraction (type)",
+          "Two-digit − smaller.", "mathematics", vec![]),
+        t("choice-round10", "choice", "round10", "Round to nearest ten (choice)",
+          "Rounding with number-line sense.", "mathematics", vec![]),
+        t("choice-mul", "choice", "mul", "Times tables (choice)",
+          "Multiplication facts, pick the answer.", "mathematics", vec![
+            ParamField { key: "tables", label: "Tables", kind: "int-list",
+                default: serde_json::json!([2, 5, 10]), min: Some(1), max: Some(12),
+                options: &[], help: "Comma-separated, e.g. 2, 5, 10." }]),
+        t("entry-mul", "entry-number", "mul", "Times tables (type)",
+          "Multiplication facts, type the answer.", "mathematics", vec![
+            ParamField { key: "tables", label: "Tables", kind: "int-list",
+                default: serde_json::json!([3, 4, 6, 7, 8, 9]), min: Some(1), max: Some(12),
+                options: &[], help: "Comma-separated, e.g. 3, 4, 6, 7, 8, 9." }]),
+        t("entry-div", "entry-number", "div", "Division facts (type)",
+          "Inverse of the times tables.", "mathematics", vec![]),
+        t("choice-fraction", "choice", "fraction", "Parts of a whole (choice)",
+          "Half / quarter / third of a quantity.", "mathematics", vec![]),
+        t("choice-money", "choice", "money", "Coins (choice)",
+          "Two coins, total cents.", "mathematics", vec![]),
+        t("entry-word", "entry-word", "", "Sight-word typing",
+          "Type the word (hide-and-type from memory).", "language", vec![level()]),
+        t("choice-word-choice", "choice", "word-choice", "Pick the word (choice)",
+          "Find the named sight word among choices.", "language", vec![level()]),
+        t("choice-initial", "choice", "initial", "First sounds (choice)",
+          "Starting letter of a pictured-by-word noun.", "language", vec![]),
+        t("match-rhyme", "match", "rhyme", "Rhyming match",
+          "Tap-to-pair rhyming words.", "language", vec![]),
+        t("match-opposites", "match", "opposites", "Opposites match",
+          "Tap-to-pair opposites.", "language", vec![]),
+        t("match-vocab", "match", "vocab", "Word meanings match",
+          "Vocab words matched to their hints.", "language", vec![]),
+        t("choice-sentence", "choice", "sentence", "Finish the sentence (choice)",
+          "Missing word that makes sense.", "language", vec![]),
+        t("choice-plural", "choice", "plural", "Plurals (choice)",
+          "One cat, two ___?", "language", vec![]),
+    ]
+}
+
+pub fn template_for(activity: &str, params: &serde_json::Value) -> Option<TemplateDef> {
+    let op = params["op"].as_str().unwrap_or("");
+    templates().into_iter().find(|t| t.activity == activity && t.op == op)
+}
+
+/// Validate skill params against the template schema; returns
+/// the normalized params (defaults filled, op pinned) or a
+/// plain-language error. Unknown keys are refused so a typo
+/// cannot silently become a dead parameter.
+pub fn validate_params(activity: &str, params: &serde_json::Value)
+    -> Result<serde_json::Value, String>
+{
+    let def = template_for(activity, params)
+        .ok_or_else(|| format!("unknown template {activity}/{}",
+            params["op"].as_str().unwrap_or("")))?;
+    let obj = params.as_object().ok_or("params must be an object")?;
+    for key in obj.keys() {
+        if key != "op" && !def.fields.iter().any(|f| f.key == key) {
+            return Err(format!("{} has no parameter '{key}'", def.label));
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if !def.op.is_empty() {
+        out.insert("op".into(), serde_json::json!(def.op));
+    }
+    for f in &def.fields {
+        let v = obj.get(f.key).cloned().unwrap_or_else(|| f.default.clone());
+        match f.kind {
+            "int" => {
+                let n = v.as_i64().ok_or_else(|| format!("{} must be a whole number", f.label))?;
+                if let (Some(lo), Some(hi)) = (f.min, f.max) {
+                    if n < lo || n > hi {
+                        return Err(format!("{} must be between {lo} and {hi}", f.label));
+                    }
+                }
+                out.insert(f.key.into(), serde_json::json!(n));
+            }
+            "int-list" => {
+                let arr = v.as_array().ok_or_else(|| format!("{} must be a list", f.label))?;
+                if arr.is_empty() || arr.len() > 12 {
+                    return Err(format!("{} needs 1–12 entries", f.label));
+                }
+                let mut nums = Vec::new();
+                for x in arr {
+                    let n = x.as_i64().ok_or_else(|| format!("{} entries must be whole numbers", f.label))?;
+                    if let (Some(lo), Some(hi)) = (f.min, f.max) {
+                        if n < lo || n > hi {
+                            return Err(format!("{} entries must be between {lo} and {hi}", f.label));
+                        }
+                    }
+                    if !nums.contains(&n) { nums.push(n); }
+                }
+                out.insert(f.key.into(), serde_json::json!(nums));
+            }
+            _ => return Err(format!("unsupported field kind {}", f.kind)),
+        }
+    }
+    if def.activity == "number-line" {
+        let (min, max, step) = (out["min"].as_i64().unwrap_or(0),
+            out["max"].as_i64().unwrap_or(100), out["step"].as_i64().unwrap_or(5));
+        if max <= min + step {
+            return Err("number line must span more than one step".into());
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Would adding `prereqs` to `slug` create a cycle in the graph
+/// (slug -> prereq edges)? Pure + cycle-safe for the tree UI.
+pub fn prereq_cycle(slug: &str, prereqs: &[String],
+                    graph: &std::collections::HashMap<String, Vec<String>>) -> bool {
+    let mut stack: Vec<String> = prereqs.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == slug { return true; }
+        if seen.insert(cur.clone()) {
+            if let Some(next) = graph.get(&cur) {
+                stack.extend(next.iter().cloned());
+            }
+        }
+    }
+    false
+}
+
+/// Preview items for an adult: same generator students get,
+/// plus the answer/explanation decoded from the signed token.
+/// Never exposed on student surfaces.
+pub fn preview(secret: &str, skill: &Skill, count: usize,
+               words: &[(String, i64, String, String)]) -> Vec<serde_json::Value> {
+    generate(secret, skill, count, words).into_iter().map(|it| {
+        let p = verify(secret, &it.token);
+        let mut v = serde_json::to_value(&it).unwrap_or_default();
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("token");
+            let answer = p.as_ref().map(|p| {
+                if p.kind == "match" {
+                    serde_json::from_str::<serde_json::Value>(&p.answer)
+                        .map(|m| m.as_object().map(|o| o.iter()
+                            .map(|(k, val)| format!("{k} → {}", val.as_str().unwrap_or("")))
+                            .collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                        .unwrap_or_else(|_| p.answer.clone())
+                } else { p.answer.clone() }
+            }).unwrap_or_default();
+            obj.insert("answer".into(), serde_json::json!(answer));
+            obj.insert("explanation".into(),
+                serde_json::json!(p.map(|p| p.explanation).unwrap_or_default()));
+        }
+        v
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,7 +772,7 @@ mod tests {
         Skill {
             slug: "t".into(), name: "T".into(), subject: "mathematics".into(),
             strand: "B".into(), grade: 2, expectation: "B2".into(),
-            template: template.into(),
+            template: template.into(), template_version: "1.0.0".into(),
             params: serde_json::json!({"op": op, "max": 20, "total": 20, "tables": [7]}),
             prereqs: vec![],
         }
@@ -557,6 +793,55 @@ mod tests {
                 assert!(grade("other-secret", &it.token, "4").is_none());
             }
         }
+    }
+
+    #[test]
+    fn template_schema_validates_and_previews() {
+        // Defaults filled, op pinned.
+        let v = validate_params("choice", &serde_json::json!({"op": "add"})).unwrap();
+        assert_eq!(v["max"], 20);
+        // Out of range / unknown key / unknown template refused.
+        assert!(validate_params("choice", &serde_json::json!({"op": "add", "max": 1})).is_err());
+        assert!(validate_params("choice", &serde_json::json!({"op": "add", "mxa": 5})).is_err());
+        assert!(validate_params("choice", &serde_json::json!({"op": "nope"})).is_err());
+        assert!(validate_params("number-line",
+            &serde_json::json!({"min": 0, "max": 10, "step": 50})).is_err());
+        // Every registry template validates its own defaults and
+        // generates preview items with answers, no token leak.
+        let words = vec![("the".to_string(), 1, "sight".to_string(), String::new()),
+                         ("and".to_string(), 1, "sight".to_string(), String::new()),
+                         ("is".to_string(), 1, "sight".to_string(), String::new()),
+                         ("you".to_string(), 1, "sight".to_string(), String::new()),
+                         ("big".to_string(), 2, "vocab".to_string(), "large".to_string()),
+                         ("fast".to_string(), 2, "vocab".to_string(), "quick".to_string()),
+                         ("happy".to_string(), 2, "vocab".to_string(), "glad".to_string()),
+                         ("cold".to_string(), 2, "vocab".to_string(), "not warm".to_string())];
+        for def in templates() {
+            let mut params = serde_json::Map::new();
+            if !def.op.is_empty() { params.insert("op".into(), serde_json::json!(def.op)); }
+            let params = validate_params(def.activity,
+                &serde_json::Value::Object(params)).unwrap();
+            let sk = Skill { slug: "t".into(), name: "T".into(), subject: "mathematics".into(),
+                strand: "B".into(), grade: 2, expectation: "B2".into(),
+                template: def.activity.into(), template_version: def.version.into(), params, prereqs: vec![] };
+            let items = preview("secret", &sk, 3, &words);
+            assert_eq!(items.len(), 3, "{}", def.id);
+            for it in &items {
+                assert!(it.get("token").is_none(), "{}", def.id);
+                assert!(!it["answer"].as_str().unwrap_or("").is_empty(), "{}", def.id);
+                assert!(!it["prompt"].as_str().unwrap_or("").is_empty(), "{}", def.id);
+            }
+        }
+    }
+
+    #[test]
+    fn prereq_cycle_detection() {
+        let mut g = std::collections::HashMap::new();
+        g.insert("a".to_string(), vec!["b".to_string()]);
+        g.insert("b".to_string(), vec!["c".to_string()]);
+        assert!(prereq_cycle("c", &["a".to_string()], &g));
+        assert!(prereq_cycle("a", &["a".to_string()], &g));
+        assert!(!prereq_cycle("d", &["a".to_string()], &g));
     }
 
     #[test]

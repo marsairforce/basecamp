@@ -27,3 +27,18 @@ opposites-match,Opposite words,language,B. Foundations of Language,2,B3 Vocabula
 vocab-match,Word meanings,language,B. Foundations of Language,3,B3 Vocabulary,match,"{""op"":""vocab""}",sight-words-2
 sentence-blank,Finish the sentence,language,B. Foundations of Language,3,B2 Language foundations for reading,choice,"{""op"":""sentence""}",word-choice-1
 plural-words,One and many (plurals),language,B. Foundations of Language,2,B2 Conventions,choice,"{""op"":""plural""}",sight-words-1
+integer-fluency-8,Integer and operations fluency,mathematics,B. Number,8,B2 Operations,choice,"{""op"":""add"",""max"":200}",add-2digit|subtract-2digit
+one-step-equations-8,One-step equations,mathematics,C. Algebra,8,C2 Equations and inequalities,entry-number,"{""op"":""bond"",""total"":100}",integer-fluency-8
+linear-patterns-8,Linear patterns,mathematics,C. Algebra,8,C1 Algebraic and graphical modelling,entry-number,"{""op"":""skip""}",skip-count|integer-fluency-8
+mth1w-number-fluency,MTH1W number fluency (times tables to 12),mathematics,B. Number (MTH1W),9,B1 Number sense and operations,entry-number,"{""op"":""mul"",""tables"":[6,7,8,9,11,12]}",multiply-10x10|integer-fluency-8
+mth1w-rationals,MTH1W rational numbers (parts of a whole),mathematics,B. Number (MTH1W),9,B1 Number sense and operations,choice,"{""op"":""fraction""}",fractions-parts|integer-fluency-8
+mth1w-algebra,MTH1W algebra (one-step equations),mathematics,C. Algebra (MTH1W),9,C1 Algebraic expressions and equations,entry-number,"{""op"":""bond"",""total"":250}",one-step-equations-8
+mth1w-linear-relations,MTH1W linear relations (patterns),mathematics,C. Algebra (MTH1W),9,C2 Linear and non-linear relations,entry-number,"{""op"":""skip""}",linear-patterns-8|mth1w-algebra
+eng1w-vocab,ENG1W vocabulary meanings,language,B. Foundations of Language (ENG1W),9,B3 Vocabulary,match,"{""op"":""vocab""}",vocab-match
+eng1w-sentence,ENG1W sentence sense,language,C. Comprehension (ENG1W),9,C1 Reading comprehension,choice,"{""op"":""sentence""}",sentence-blank
+science-life-systems-2,Life systems word meanings,science,B. Life Systems,2,B1 Needs and characteristics of living things,match,"{""op"":""vocab""}",
+science-matter-energy-5,Matter and energy word meanings,science,C. Matter and Energy,5,C1 Properties and changes in matter,match,"{""op"":""vocab""}",science-life-systems-2
+science-snc1w-vocab,SNC1W science vocabulary,science,A. STEM Skills (SNC1W),9,A1 Scientific investigation skills,match,"{""op"":""vocab""}",science-matter-energy-5
+music-note-names-1,Note names and music words,music,Reading Notation,1,Elements of music: pitch,match,"{""op"":""vocab""}",
+music-rhythm-4,Rhythm word meanings,music,Rhythm,4,Elements of music: duration,match,"{""op"":""vocab""}",music-note-names-1
+music-ami1o-vocab,AMI1O music vocabulary,music,Elements of Music (AMI1O),9,Creating and performing,match,"{""op"":""vocab""}",music-rhythm-4

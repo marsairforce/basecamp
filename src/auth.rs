@@ -396,13 +396,16 @@ pub enum Requirement {
     Parent,
     Teacher,
     Content,
+    /// Content read: teacher/parent browse + preview;
+    /// writes stay Content (content_admin/site_admin).
+    ContentRead,
     Site,
     /// Taxonomy admin: site, board, or school admin. Handlers
     /// scope-check which board/school the caller may touch.
     TaxonomyAdmin,
 }
 
-pub fn classify(_method: &Method, path: &str) -> Requirement {
+pub fn classify(method: &Method, path: &str) -> Requirement {
     if path == "/api/health" || path == "/api/me" || path.starts_with("/auth/")
         || path.starts_with("/api/kiosk/") || path == "/api/answer"
         || path == "/api/profiles/picker" || path == "/api/login/pin"
@@ -428,7 +431,12 @@ pub fn classify(_method: &Method, path: &str) -> Requirement {
         return Requirement::AnyRole;
     }
     if path.starts_with("/api/content/") {
-        return Requirement::Content;
+        // Teacher/parent read, content_admin/site_admin write.
+        // Preview is a POST but read-only generation; export is
+        // a GET but a write-role surface (overlay download).
+        let read = (*method == Method::GET && path != "/api/content/export")
+            || path.ends_with("/preview");
+        return if read { Requirement::ContentRead } else { Requirement::Content };
     }
     if path.starts_with("/api/settings/") {
         // Settings (incl. the database-backend wizard) is site
@@ -468,6 +476,8 @@ pub fn authorize(req: Requirement, user: Option<&CurrentUser>) -> Result<(), Sta
                 Requirement::Parent => u.has(ROLE_PARENT) || u.has(ROLE_SITE),
                 Requirement::Teacher => u.has(ROLE_TEACHER) || u.has(ROLE_SITE) || u.has(ROLE_BOARD) || u.has(ROLE_SCHOOL),
                 Requirement::Content => u.has(ROLE_CONTENT) || u.has(ROLE_SITE),
+                Requirement::ContentRead => u.has(ROLE_TEACHER) || u.has(ROLE_PARENT)
+                    || u.has(ROLE_CONTENT) || u.has(ROLE_SITE),
                 Requirement::Site => u.has(ROLE_SITE),
                 Requirement::TaxonomyAdmin => u.has(ROLE_SITE) || u.has(ROLE_BOARD) || u.has(ROLE_SCHOOL),
                 Requirement::Public | Requirement::Authenticated => true,
@@ -1152,6 +1162,31 @@ mod tests {
         assert_eq!(classify(&Method::GET, "/api/kiosk/skills"), Requirement::Public);
         assert_eq!(classify(&Method::POST, "/api/set/complete"), Requirement::Student);
         assert_eq!(classify(&Method::GET, "/api/parent/children"), Requirement::Parent);
+    }
+
+    #[test]
+    fn content_read_write_matrix() {
+        let teacher = user(&["teacher"], "oidc");
+        let parent = user(&["parent"], "oidc");
+        let content = user(&["content_admin"], "oidc");
+        let student = user(&["student"], "oidc");
+        let pin = user(&["student", "teacher"], "pin");
+        // Browse + preview: teacher/parent read.
+        for u in [&teacher, &parent, &content] {
+            assert!(authorize(classify(&Method::GET, "/api/content/skills"), Some(u)).is_ok());
+            assert!(authorize(classify(&Method::POST, "/api/content/skills/x/preview"), Some(u)).is_ok());
+        }
+        // Writes: content_admin/site only.
+        for u in [&teacher, &parent, &student, &pin] {
+            assert!(authorize(classify(&Method::POST, "/api/content/skills"), Some(u)).is_err());
+            assert!(authorize(classify(&Method::PUT, "/api/content/skills/x"), Some(u)).is_err());
+            assert!(authorize(classify(&Method::POST, "/api/content/words"), Some(u)).is_err());
+            assert!(authorize(classify(&Method::GET, "/api/content/export"), Some(u)).is_err());
+        }
+        assert!(authorize(classify(&Method::POST, "/api/content/skills"), Some(&content)).is_ok());
+        // Student/PIN never read content either.
+        assert!(authorize(classify(&Method::GET, "/api/content/skills"), Some(&student)).is_err());
+        assert!(authorize(classify(&Method::GET, "/api/content/skills"), Some(&pin)).is_err());
     }
 
     #[test]

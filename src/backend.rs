@@ -234,8 +234,41 @@ const TABLES: &[TableSpec] = &[
             ("slug", Text), ("name", Text), ("subject", Text), ("strand", Text),
             ("grade", Int), ("expectation", Text), ("template", Text),
             ("params_json", Text), ("prereqs", Text), ("source", Text), ("deleted", Int),
+            ("template_version", Text),
         ],
         order_by: "slug",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "subjects",
+        columns: &[
+            ("slug", Text), ("name", Text), ("icon", Text),
+            ("description", Text), ("sort", Int),
+        ],
+        order_by: "sort, slug",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "strands",
+        columns: &[("subject_slug", Text), ("name", Text), ("sort", Int)],
+        order_by: "subject_slug, sort, name",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "curriculum_entries",
+        columns: &[
+            ("id", Int), ("jurisdiction", Text), ("subject", Text),
+            ("grade_min", Int), ("grade_max", Int), ("strand", Text),
+            ("code", Text), ("title", Text), ("bullets", Text),
+            ("source_url", Text), ("source_verified", Int),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
+        name: "skill_curriculum",
+        columns: &[("skill_slug", Text), ("entry_id", Int)],
+        order_by: "skill_slug, entry_id",
         has_identity: false,
     },
     TableSpec {
@@ -296,6 +329,12 @@ const TABLES: &[TableSpec] = &[
             ("days_per_week", Int),
         ],
         order_by: "student_id",
+        has_identity: false,
+    },
+    TableSpec {
+        name: "goal_subjects",
+        columns: &[("student_id", Int), ("subject", Text), ("minutes", Int)],
+        order_by: "student_id, subject",
         has_identity: false,
     },
     TableSpec {
@@ -382,7 +421,7 @@ const TABLES: &[TableSpec] = &[
 /// rows in known tables both count. `sessions` and `auth_flows`
 /// are the deliberate exclusions — ephemeral auth state.
 const BASECAMP_TABLES: &[&str] = &[
-    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
+    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings", "sessions", "auth_flows", "_sqlx_migrations",
 ];
 
 #[derive(Debug, Clone)]
@@ -1946,13 +1985,13 @@ mod tests {
         assert!(!names.contains(&"auth_flows"));
         for expected in [
             "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites",
-            "skills", "words", "attempts", "mastery", "sets_completed",
-            "badges", "goals", "recommendations", "rewards", "redemptions",
+            "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed",
+            "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions",
             "ledger", "module_best", "plan_days", "notifications", "settings",
         ] {
             assert!(names.contains(&expected), "spec missing {expected}");
         }
-        assert_eq!(names.len(), 29);
+        assert_eq!(names.len(), 34);
         // FK order: profiles before the link tables that reference
         // it; rewards before redemptions that point at them.
         let pos = |n: &str| names.iter().position(|t| *t == n).unwrap();
@@ -2017,7 +2056,10 @@ mod tests {
             include_str!("../migrations/sqlite/007_school_boards.sql"),
             include_str!("../migrations/sqlite/008_closures.sql"),
             include_str!("../migrations/sqlite/009_teacher_hire_invites.sql"),
-            include_str!("../migrations/sqlite/010_board_school_fields.sql")));
+            include_str!("../migrations/sqlite/010_board_school_fields.sql"),
+            include_str!("../migrations/sqlite/011_template_version.sql"),
+            include_str!("../migrations/sqlite/012_subjects.sql"),
+            include_str!("../migrations/sqlite/013_curriculum.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2028,7 +2070,10 @@ mod tests {
             include_str!("../migrations/postgres/007_school_boards.sql"),
             include_str!("../migrations/postgres/008_closures.sql"),
             include_str!("../migrations/postgres/009_teacher_hire_invites.sql"),
-            include_str!("../migrations/postgres/010_board_school_fields.sql")));
+            include_str!("../migrations/postgres/010_board_school_fields.sql"),
+            include_str!("../migrations/postgres/011_template_version.sql"),
+            include_str!("../migrations/postgres/012_subjects.sql"),
+            include_str!("../migrations/postgres/013_curriculum.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
