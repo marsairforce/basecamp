@@ -297,3 +297,6 @@ snapshotted on assignment rows as context.
 - Skills table: sortable columns, default prerequisite-
   topological flat order, foldable tree under primary
   prerequisite (multi-parent skills appear once).
+
+
+Typing template (`typing`): hangman blanks, green/red keystroke feedback, home-row → sentences, accuracy/WPM scoring, optional hint keyboard and synthesized typewriter sound (mutable, low volume). Physical keyboard recommended. For a full course we link out to Typing Jungle (https://www.edclub.com/library/typing-jungle) instead of copying it.

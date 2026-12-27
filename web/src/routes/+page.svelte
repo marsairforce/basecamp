@@ -70,6 +70,95 @@
 	}
 	let wordHidden = $state(false);
 	let exactCase = $state(false);
+	// typing module state
+	let typePos = $state(0);
+	let typeErrors = $state(0);
+	let typeWrongAt = $state(-1);
+	let typeFilled = $state<Record<number, boolean>>({}); // pos -> correct?
+	let typeStart = $state(0);
+	let pendingTyping = $state<{ wpm: number; typing_accuracy: number } | null>(null);
+	let showKeyboard = $state(true);
+	let typewriterSound = $state(
+		typeof localStorage !== 'undefined' && localStorage.getItem('typewriter-sound') !== 'off');
+	let audioCtx: AudioContext | null = null;
+	const KEY_ROWS = ['1234567890', 'qwertyuiop', 'asdfghjkl;', 'zxcvbnm,.'];
+	function typingFigure(it: any) {
+		try { return JSON.parse(it?.figure || '{}'); } catch { return {}; }
+	}
+	function resetTyping(it: any) {
+		typePos = 0; typeErrors = 0; typeWrongAt = -1; typeFilled = {};
+		typeStart = 0; pendingTyping = null;
+		showKeyboard = typingFigure(it).keyboard !== 'off';
+	}
+	// Synthesized typewriter: short filtered noise click per key,
+	// bell ding at line end. No assets, low volume, mutable.
+	function typeSound(kind: 'key' | 'wrong' | 'ding') {
+		if (!typewriterSound || typeof window === 'undefined') return;
+		try {
+			audioCtx ??= new AudioContext();
+			const ctx = audioCtx, t = ctx.currentTime;
+			const gain = ctx.createGain();
+			gain.gain.value = kind === 'ding' ? 0.08 : 0.05;
+			gain.connect(ctx.destination);
+			if (kind === 'ding') {
+				const o = ctx.createOscillator();
+				o.frequency.value = 2093; o.type = 'sine';
+				gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+				o.connect(gain); o.start(t); o.stop(t + 0.5);
+			} else {
+				const len = Math.floor(ctx.sampleRate * 0.03);
+				const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+				const d = buf.getChannelData(0);
+				for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+				const src = ctx.createBufferSource(); src.buffer = buf;
+				const f = ctx.createBiquadFilter();
+				f.type = 'bandpass'; f.frequency.value = kind === 'wrong' ? 700 : 1800;
+				src.connect(f); f.connect(gain); src.start(t);
+			}
+		} catch { /* sound is decoration, never break typing */ }
+	}
+	function toggleTypewriter() {
+		typewriterSound = !typewriterSound;
+		try { localStorage.setItem('typewriter-sound', typewriterSound ? 'on' : 'off'); } catch {}
+		if (typewriterSound) typeSound('key');
+	}
+	async function typeKey(ch: string) {
+		if (!item || item.kind !== 'typing' || feedback?.done) return;
+		const fig = typingFigure(item);
+		const target: string = fig.target || '';
+		if (typePos >= target.length) return;
+		if (!typeStart) typeStart = Date.now();
+		const want = target[typePos];
+		if (ch === want) {
+			typeFilled = { ...typeFilled, [typePos]: true };
+			typeWrongAt = -1; typePos += 1; typeSound('key');
+		} else {
+			typeErrors += 1; typeWrongAt = typePos; typeSound('wrong');
+			if (fig.advance === 'allow-errors') {
+				typeFilled = { ...typeFilled, [typePos]: false };
+				typePos += 1;
+			} else {
+				setTimeout(() => { if (typeWrongAt === typePos) typeWrongAt = -1; }, 350);
+				return;
+			}
+		}
+		if (typePos >= target.length) {
+			typeSound('ding');
+			const text = target.split('').map((c, i) => typeFilled[i] === false ? '�' : c).join('');
+			const ms = Date.now() - typeStart;
+			const correctChars = target.length - Object.values(typeFilled).filter((v) => v === false).length;
+			pendingTyping = {
+				wpm: ms > 1000 ? (correctChars / 5) / (ms / 60000) : 0,
+				typing_accuracy: correctChars / Math.max(1, correctChars + typeErrors)
+			};
+			await submit(JSON.stringify({ text, errors: typeErrors, ms }));
+		}
+	}
+	function typingKeydown(e: KeyboardEvent) {
+		if (e.metaKey || e.ctrlKey || e.altKey) return;
+		if (e.key === 'Backspace') { e.preventDefault(); return; }
+		if (e.key.length === 1) { e.preventDefault(); typeKey(e.key); }
+	}
 	let setResult = $state<any>(null);
 
 	// student
@@ -538,6 +627,7 @@
 			idx = 0; results = []; feedback = null; tries = 0;
 			setResult = null; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
 			wordHidden = false;
+			resetTyping(data.items[0]);
 			itemStart = Date.now();
 			if (data.items[0]?.kind === 'number-line') {
 				lineValue = Math.round((data.items[0].line_min + data.items[0].line_max) / 2);
@@ -566,7 +656,9 @@
 					final_correct: graded.correct,
 					hints: 0,
 					ms: Date.now() - itemStart,
-					misconception: graded.misconception || ''
+					misconception: graded.misconception || '',
+					wpm: pendingTyping?.wpm ?? 0,
+					typing_accuracy: pendingTyping?.typing_accuracy ?? 0
 				}];
 				feedback = { ...graded, done: true };
 			} else {
@@ -582,6 +674,7 @@
 		wordHidden = false;
 		if (idx + 1 < playing.items.length) {
 			idx += 1;
+			resetTyping(item);
 			itemStart = Date.now();
 			if (item?.kind === 'number-line') {
 				lineValue = Math.round((item.line_min + item.line_max) / 2);
@@ -594,8 +687,11 @@
 	async function finishSet() {
 		const correct = results.filter((r) => r.first_try_correct).length;
 		if (playing.kiosk) {
+			const tw = results.filter((r) => r.wpm > 0);
 			setResult = {
 				kiosk: true,
+				typing_wpm: tw.length ? tw.reduce((a, r) => a + r.wpm, 0) / tw.length : 0,
+				typing_accuracy: tw.length ? tw.reduce((a, r) => a + r.typing_accuracy, 0) / tw.length : 0,
 				score: Math.round((correct / Math.max(1, results.length)) * 100),
 				correct, total: results.length
 			};
@@ -1811,7 +1907,10 @@
 		<h2>📒 Ledger</h2>
 		<p class="muted">{c.analytics.solid_count} skills solid ·
 			{c.analytics.sets_completed} sets ·
-			{c.analytics.streak}-day streak</p>
+			{c.analytics.streak}-day streak
+			{#each Object.entries(c.analytics.best_wpm ?? {}) as [skill, wpm]}
+				<span class="chip">⌨️ {skill}: best {Math.round(wpm as number)} WPM</span>
+			{/each}</p>
 		{#if c.analytics.ledger?.length}
 			<div class="table-scroll"><table>
 				<thead><tr><th>Source</th><th>Skill</th><th>Assigned by</th>
@@ -1828,7 +1927,8 @@
 							<td>{fmtDay(row.attempted_at)}</td>
 							<td>{fmtDuration(row.duration_ms)}</td>
 							<td>{row.score == null ? '—'
-								: `${row.correct}/${row.items} (${Math.round(row.score * 100)}%)`}</td>
+								: `${row.correct}/${row.items} (${Math.round(row.score * 100)}%)`}
+								{#if row.typing_wpm}<br /><span class="muted">⌨️ {Math.round(row.typing_wpm)} WPM · {Math.round((row.typing_accuracy ?? 0) * 100)}% acc</span>{/if}</td>
 							<td><span class="chip {row.status === 'pending' ? 'shaky' : 'solid'}">{row.status}</span></td>
 						</tr>
 					{/each}
@@ -2128,6 +2228,9 @@
 								<div>{#each it.left as l}<button class="big" disabled>{l}</button>{/each}</div>
 								<div>{#each it.right as r}<button class="big" disabled>{r}</button>{/each}</div>
 							</div>
+						{:else if it.kind === 'typing'}
+							<p class="typing-target preview-typing">{typingFigure(it).target}</p>
+							<p class="muted small">Hangman blanks in play; physical keyboard recommended.</p>
 						{:else if it.kind === 'sort-columns'}
 							<div class="sort-cols" style="grid-template-columns: repeat({it.right.length}, 1fr)">
 								{#each it.right as col}<div class="sort-col"><h3>{col}</h3></div>{/each}
@@ -2352,6 +2455,50 @@
 			</div>
 			<button class="primary big" disabled={!!feedback?.done}
 				onclick={() => submit(JSON.stringify(matchPairs))}>Check my sorting</button>
+		{:else if item.kind === 'typing'}
+			{@const fig = typingFigure(item)}
+			<p class="muted">⌨️ A physical keyboard works best here. Type each letter —
+				correct fills <span class="type-good">green</span>, wrong flashes
+				<span class="type-bad">red</span>{fig.advance === 'allow-errors' ? ' and moves on' : ' — type the right letter to advance'}.
+				For a full typing course, try
+				<a href="https://www.edclub.com/library/typing-jungle" target="_blank" rel="noopener">Typing Jungle</a>.</p>
+			<div class="row">
+				<label><input type="checkbox" bind:checked={showKeyboard} style="width:auto" /> keyboard hint</label>
+				<button onclick={toggleTypewriter} aria-pressed={typewriterSound}>
+					{typewriterSound ? '🔊 Typewriter sound on' : '🔇 Typewriter sound off'}</button>
+				{#if typeStart}<span class="chip">{typeErrors} wrong key{typeErrors === 1 ? '' : 's'}</span>{/if}
+			</div>
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div class="typing-target" tabindex="0" role="textbox" aria-label="Typing area — click and type"
+				onkeydown={typingKeydown} onclick={(e) => (e.currentTarget as HTMLElement).focus()}>
+				{#each (fig.target || '').split('') as ch, i}
+					<span class="type-cell" class:space={ch === ' '}
+						class:done={i < typePos && typeFilled[i] !== false}
+						class:missed={i < typePos && typeFilled[i] === false}
+						class:current={i === typePos}
+						class:wrong={i === typeWrongAt}>
+						<span class="type-char">{i < typePos || ch === ' ' ? (ch === ' ' ? '␣' : ch) : ch}</span>
+						<span class="type-blank"></span>
+					</span>
+				{/each}
+			</div>
+			<p class="muted small">Click the letters, then type. The lit key is next.</p>
+			{#if showKeyboard}
+				<div class="type-keyboard" aria-hidden="true">
+					{#each KEY_ROWS as row}
+						<div class="type-krow">
+							{#each row.split('') as k}
+								<button class="type-key" class:next={(fig.target || '')[typePos]?.toLowerCase() === k}
+									class:home={'asdfjkl;'.includes(k)}
+									onclick={() => typeKey(k)}>{k}</button>
+							{/each}
+						</div>
+					{/each}
+					<div class="type-krow"><button class="type-key space-key"
+						class:next={(fig.target || '')[typePos] === ' '}
+						onclick={() => typeKey(' ')}>space</button></div>
+				</div>
+			{/if}
 		{:else if item.kind === 'map-pin'}
 			<p class="muted">Tap the map to drop your pin, or pick from the list (keyboard friendly).</p>
 			{@render canadaMap(MAP_REGIONS, true)}
@@ -2413,10 +2560,19 @@
 			<h1>🏁 {setResult.score}%</h1>
 			<p>{setResult.correct} of {setResult.total} right on the first try.
 				Nothing was saved — that’s the kiosk way.</p>
+			{#if setResult.typing_wpm > 0}
+				<p>⌨️ {Math.round(setResult.typing_wpm)} WPM · {Math.round(setResult.typing_accuracy * 100)}% accuracy</p>
+			{/if}
 			<button class="primary big" onclick={() => (view = 'home')}>Back to the menu</button>
 		{:else}
 			<h1>{setResult.new_badge ? '🏅 New trail marker!' : '🏁 Set complete'}</h1>
 			<p>{setResult.correct} of {setResult.total} right on the first try.</p>
+			{#if setResult.typing_wpm > 0}
+				<p>⌨️ {Math.round(setResult.typing_wpm)} WPM · {Math.round(setResult.typing_accuracy * 100)}% accuracy
+					{#if setResult.best_wpm > setResult.typing_wpm + 0.5}
+						(best {Math.round(setResult.best_wpm)} WPM)
+					{:else if setResult.best_wpm > 0}— new best! 🏆{/if}</p>
+			{/if}
 			{#if setResult.coins_earned > 0}
 				<p class="coins">+{setResult.coins_earned} capers 🪙
 					(balance {setResult.balance})</p>
@@ -4594,5 +4750,36 @@
 		border: 1px solid var(--border); border-radius: 8px;
 		padding: 0.6rem 0.8rem; background: var(--panel-2);
 		font-family: var(--mono); font-size: 0.9rem;
+	}
+
+	.typing-target { font-family: 'Courier Prime', 'Special Elite', 'American Typewriter',
+		ui-monospace, 'Courier New', monospace; font-size: 2rem; letter-spacing: 0.06em;
+		line-height: 1.5; padding: 1rem; border: 1px solid var(--border);
+		border-radius: 12px; cursor: text; outline: none; word-break: break-word; }
+	.typing-target:focus { border-color: var(--accent); }
+	.type-cell { display: inline-flex; flex-direction: column; align-items: center;
+		min-width: 0.72em; }
+	.type-char { opacity: 0.45; }
+	.type-cell.done .type-char { opacity: 1; color: var(--good, #7fb069); font-weight: 700; }
+	.type-cell.missed .type-char { opacity: 1; color: #e4572e; font-weight: 700; }
+	.type-cell.current .type-char { opacity: 0.9; }
+	.type-blank { width: 0.85em; height: 0.14em; border-radius: 2px;
+		background: var(--muted); opacity: 0.55; }
+	.type-cell.done .type-blank { background: var(--good, #7fb069); opacity: 1; }
+	.type-cell.missed .type-blank, .type-cell.wrong .type-blank { background: #e4572e; opacity: 1; }
+	.type-cell.wrong { background: rgba(228, 87, 46, 0.25); border-radius: 6px; }
+	.type-cell.current .type-blank { background: var(--accent); opacity: 1; }
+	.type-good { color: var(--good, #7fb069); font-weight: 700; }
+	.type-bad { color: #e4572e; font-weight: 700; }
+	.type-keyboard { margin-top: 0.8rem; display: grid; gap: 0.35rem; justify-items: center; }
+	.type-krow { display: flex; gap: 0.35rem; }
+	.type-key { min-width: 2.4rem; padding: 0.55rem 0; font-family: ui-monospace, monospace;
+		text-transform: uppercase; }
+	.type-key.home { border-bottom: 3px solid var(--muted); }
+	.type-key.next { background: var(--accent); color: #1a1207; font-weight: 800; }
+	.type-key.space-key { min-width: 16rem; text-transform: none; }
+	.preview-typing { font-size: 1.4rem; }
+	@media (prefers-reduced-motion: reduce) {
+		.type-cell.wrong { transition: none; }
 	}
 </style>
