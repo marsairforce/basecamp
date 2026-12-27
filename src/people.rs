@@ -2190,7 +2190,7 @@ mod tests {
         assert_eq!(teacher_school_ids(&pool, "sub-msk").await, vec![school_a]);
         // Board admin appoints school admins only in own board;
         // never board admins. School admin appoints nobody.
-        let st = AppState { pool: pool.clone(), secret: "test".into(),
+        let st = AppState { pool: pool.clone(), secret: "test".into(), chat: crate::chat::ChatState::default(),
             auth: auth::AuthState::new(pool.clone(), auth::AuthConfig {
                 mode: auth::AuthMode::Standalone, issuer_url: String::new(),
                 internal_url: String::new(), client_id: "basecamp".into(),

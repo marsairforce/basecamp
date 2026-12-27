@@ -12,9 +12,11 @@
 //! a database.
 
 mod auth;
+mod chat;
 mod backend;
 mod db;
 mod engine;
+mod forum;
 mod people;
 mod seed;
 
@@ -40,6 +42,7 @@ use std::collections::HashMap;
 pub(crate) struct AppState {
     pub(crate) pool: Pool,
     pub(crate) auth: AuthState,
+    pub(crate) chat: chat::ChatState,
     secret: String,
 }
 
@@ -2513,7 +2516,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let auth_state = AuthState::new(pool.clone(), config, secret.clone());
     let backend_state = backend::BackendState::new(pool.clone(), db_config);
-    let state = AppState { pool, auth: auth_state.clone(), secret };
+    let state = AppState { pool, auth: auth_state.clone(), secret, chat: chat::ChatState::default() };
 
     let app = Router::new()
         .route("/api/health", get(health))
@@ -2525,6 +2528,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/login/pin", post(login_pin))
         .route("/api/login/demo", post(login_demo))
         .route("/api/skills", get(skills_list))
+        .route("/api/chat/start", post(chat::start))
+        .route("/api/chat/pair", post(chat::pair))
+        .route("/api/chat/incoming", get(chat::incoming))
+        .route("/api/chat/{id}/action", post(chat::action))
+        .route("/api/chat/{id}/ws", get(chat::ws))
+        .route("/api/forum/boards", get(forum::list_boards).post(forum::create_board))
+        .route("/api/forum/boards/{id}/threads", get(forum::list_threads).post(forum::create_thread))
+        .route("/api/forum/boards/{id}/flags", get(forum::list_flags))
+        .route("/api/forum/threads/{id}", get(forum::get_thread))
+        .route("/api/forum/threads/{id}/posts", post(forum::create_post))
+        .route("/api/forum/threads/{id}/moderate", post(forum::moderate_thread))
+        .route("/api/forum/posts/{id}/delete", post(forum::delete_post))
+        .route("/api/forum/posts/{id}/flag", post(forum::flag_post))
+        .route("/api/forum/flags/{id}/resolve", post(forum::resolve_flag))
         .route("/api/notifications", get(notifications))
         .route("/api/notifications/read", post(notifications_read))
         .route("/api/student/home", get(student_home))
