@@ -590,15 +590,24 @@ pub struct AdminScopeBody {
     #[serde(default)] school_id: i64,
 }
 
-/// Assign/revoke admin scope. Site admin only: board/school
-/// admins cannot widen their own (or anyone's) reach. The
-/// Janus role grant itself stays a Janus admin step; this row
-/// is the local scope that makes the grant mean something.
+/// Who may assign/revoke a scope row? Site admin any scope;
+/// a board admin may appoint/remove school admins for schools
+/// in their own board (hiring a principal), but never board
+/// admins and never outside their board. School admins cannot
+/// widen anyone's reach. The Janus role grant itself stays a
+/// Janus admin step; this row is the local scope.
+async fn can_assign_admin_scope(st: &AppState, u: &CurrentUser,
+    role: &str, school_id: i64) -> bool {
+    if is_site(u) { return true; }
+    role == "school_admin" && school_id > 0 && is_board_admin(u)
+        && can_admin_school(st, u, school_id).await
+}
+
 pub async fn set_admin_scope(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<AdminScopeBody>) -> ApiResult {
-    if !is_site(&u) {
+    if !can_assign_admin_scope(&st, &u, &b.role, b.school_id).await {
         return Err(err(StatusCode::FORBIDDEN,
-            "only site admin assigns board/school admin scope"));
+            "only site admin assigns board admin scope; board admins assign school admins inside their board"));
     }
     let sub = resolve_person(&st.pool, &b.sub, &b.username).await?;
     match b.role.as_str() {
@@ -620,9 +629,9 @@ pub async fn set_admin_scope(State(st): State<AppState>,
 
 pub async fn remove_admin_scope(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<AdminScopeBody>) -> ApiResult {
-    if !is_site(&u) {
+    if !can_assign_admin_scope(&st, &u, &b.role, b.school_id).await {
         return Err(err(StatusCode::FORBIDDEN,
-            "only site admin assigns board/school admin scope"));
+            "only site admin assigns board admin scope; board admins assign school admins inside their board"));
     }
     match b.role.as_str() {
         "board_admin" => {
@@ -1182,22 +1191,24 @@ pub struct InviteBody {
     avatar: Option<String>,
     student_id: Option<i64>,
     classroom_id: Option<i64>,
+    /// Teacher hire intent: school the claiming teacher joins.
+    #[serde(default)] school_id: Option<i64>,
     pin: Option<String>,
 }
 
 fn invite_json(r: &(i64, String, String, String, String, Option<i64>, Option<i64>,
-                     String, i64, i64, String), now: i64) -> serde_json::Value {
+                     String, i64, i64, String, Option<i64>), now: i64) -> serde_json::Value {
     let status = if r.7 == "pending" && r.8 <= now { "expired" } else { &r.7 };
     serde_json::json!({
         "id": r.0, "role": r.1, "email": r.2, "username": r.3,
         "display_name": r.4, "student_id": r.5, "classroom_id": r.6,
         "status": status, "expires_at": r.8, "created_at": r.9,
-        "claimed_sub": r.10,
+        "claimed_sub": r.10, "school_id": r.11,
     })
 }
 
 const INVITE_COLS: &str = "id, role_intent, email, username, display_name, \
-    student_id, classroom_id, status, expires_at, created_at, claimed_sub";
+    student_id, classroom_id, status, expires_at, created_at, claimed_sub, school_id";
 
 pub async fn create_invite(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<InviteBody>) -> ApiResult {
@@ -1217,11 +1228,34 @@ pub async fn create_invite(State(st): State<AppState>,
     // Scope: teachers/site invite anyone within their roster;
     // parents invite their own child (student) or a co-parent
     // for a child already linked to them.
+    if role != "teacher" && b.school_id.is_some() {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "school_id is only for teacher hire invites"));
+    }
     let mut student_id = b.student_id;
     match role.as_str() {
         "teacher" => {
             if !is_teacher(&u) {
-                return Err(err(StatusCode::FORBIDDEN, "only teachers invite teachers"));
+                return Err(err(StatusCode::FORBIDDEN, "only teachers and school/board admins invite teachers"));
+            }
+            // A hire invite names the school joined on claim;
+            // the inviter must administer that school. A scoped
+            // admin without a school has no hire to make.
+            match b.school_id {
+                Some(school_id) if school_id > 0 => {
+                    if !can_admin_school(&st, &u, school_id).await {
+                        return Err(err(StatusCode::FORBIDDEN,
+                            "you do not administer that school"));
+                    }
+                }
+                Some(_) => return Err(err(StatusCode::BAD_REQUEST,
+                    "pick a school for this teacher invite")),
+                None if is_taxonomy_admin(&u) && !is_site(&u)
+                    && !u.has(auth::ROLE_TEACHER) => {
+                    return Err(err(StatusCode::BAD_REQUEST,
+                        "pick a school for this teacher invite"));
+                }
+                None => {}
             }
         }
         "parent" => {
@@ -1299,12 +1333,12 @@ pub async fn create_invite(State(st): State<AppState>,
     let now = auth::now();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO invites (token_hash, role_intent, email, username, display_name, \
-         student_id, classroom_id, inviter_sub, expires_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id")
+         student_id, classroom_id, inviter_sub, expires_at, created_at, school_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id")
         .bind(auth::hash_token(&token)).bind(&role).bind(&email).bind(&username)
         .bind(b.display_name.clone().unwrap_or_default().trim())
         .bind(student_id).bind(b.classroom_id).bind(&u.sub)
-        .bind(now + INVITE_TTL_SECS).bind(now)
+        .bind(now + INVITE_TTL_SECS).bind(now).bind(b.school_id)
         .fetch_one(&st.pool).await.map_err(db_err)?;
     let base = st.auth.config.public_url.trim_end_matches('/');
     let invite_url = format!("{base}/?invite={token}");
@@ -1312,6 +1346,7 @@ pub async fn create_invite(State(st): State<AppState>,
         "id": id, "role": role, "email": email, "username": username,
         "display_name": b.display_name.unwrap_or_default(),
         "student_id": student_id, "classroom_id": b.classroom_id,
+        "school_id": b.school_id,
         "status": "pending", "expires_at": now + INVITE_TTL_SECS,
         "invite_url": invite_url,
     }})))
@@ -1319,28 +1354,37 @@ pub async fn create_invite(State(st): State<AppState>,
 
 pub async fn list_invites(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
+    // Own invites; site all; scoped admins also see teacher
+    // hire invites for schools they administer (whoever sent
+    // them), never another school's.
     let rows: Vec<(i64, String, String, String, String, Option<i64>, Option<i64>,
-                   String, i64, i64, String)> = if is_site(&u) {
-        sqlx::query_as(&format!("SELECT {INVITE_COLS} FROM invites ORDER BY id DESC LIMIT 100"))
-            .fetch_all(&st.pool).await.unwrap_or_default()
-    } else {
+                   String, i64, i64, String, Option<i64>, String)> =
         sqlx::query_as(&format!(
-            "SELECT {INVITE_COLS} FROM invites WHERE inviter_sub = $1 ORDER BY id DESC LIMIT 100"))
-            .bind(&u.sub).fetch_all(&st.pool).await.unwrap_or_default()
-    };
+            "SELECT {INVITE_COLS}, inviter_sub FROM invites ORDER BY id DESC LIMIT 500"))
+            .fetch_all(&st.pool).await.unwrap_or_default();
+    let admin_schools = school_scope(&st.pool, &u).await;
     let now = auth::now();
-    Ok(Json(serde_json::json!({
-        "invites": rows.iter().map(|r| invite_json(r, now)).collect::<Vec<_>>() })))
+    Ok(Json(serde_json::json!({ "invites": rows.iter()
+        .filter(|r| is_site(&u) || r.12 == u.sub
+            || r.11.is_some_and(|sid| admin_schools.contains(&sid)))
+        .take(100)
+        .map(|r| invite_json(&(r.0, r.1.clone(), r.2.clone(), r.3.clone(),
+            r.4.clone(), r.5, r.6, r.7.clone(), r.8, r.9, r.10.clone(), r.11), now))
+        .collect::<Vec<_>>() })))
 }
 
 pub async fn revoke_invite(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path(id): Path<i64>) -> ApiResult {
-    let inviter: Option<String> = sqlx::query_scalar(
-        "SELECT inviter_sub FROM invites WHERE id = $1")
+    let row: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT inviter_sub, school_id FROM invites WHERE id = $1")
         .bind(id).fetch_optional(&st.pool).await.ok().flatten();
-    match inviter {
-        Some(owner) if is_site(&u) || owner == u.sub => {}
-        _ => return Err(err(StatusCode::NOT_FOUND, "invite not found")),
+    let allowed = match &row {
+        Some((owner, _)) if is_site(&u) || owner == &u.sub => true,
+        Some((_, Some(school_id))) => can_admin_school(&st, &u, *school_id).await,
+        _ => false,
+    };
+    if !allowed {
+        return Err(err(StatusCode::NOT_FOUND, "invite not found"));
     }
     sqlx::query("UPDATE invites SET status = 'revoked' WHERE id = $1 AND status = 'pending'")
         .bind(id).execute(&st.pool).await.map_err(db_err)?;
@@ -1350,7 +1394,8 @@ pub async fn revoke_invite(State(st): State<AppState>,
 /// Apply one invite's association for the claiming sub. Returns
 /// Err(reason) without consuming the invite on a hard conflict.
 async fn apply_invite(pool: &crate::db::Pool, role: &str,
-    student_id: Option<i64>, classroom_id: Option<i64>, sub: &str)
+    student_id: Option<i64>, classroom_id: Option<i64>,
+    school_id: Option<i64>, sub: &str)
     -> Result<(), String> {
     match role {
         "parent" => {
@@ -1372,23 +1417,34 @@ async fn apply_invite(pool: &crate::db::Pool, role: &str,
                 }
             }
         }
-        _ => {} // teacher: association is the Janus grant itself
+        "teacher" => {
+            // Hire invite: claiming joins the named school.
+            // The teacher Janus grant itself remains an admin
+            // step there; membership waits ready for it.
+            if let Some(school_id) = school_id {
+                sqlx::query("INSERT INTO teacher_schools (teacher_sub, school_id, is_primary) \
+                             VALUES ($1, $2, 0) ON CONFLICT(teacher_sub, school_id) DO NOTHING")
+                    .bind(sub).bind(school_id).execute(pool).await
+                    .map_err(|e| format!("{e}"))?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
 
-type InviteRow = (i64, String, Option<i64>, Option<i64>, String, i64);
+type InviteRow = (i64, String, Option<i64>, Option<i64>, String, i64, Option<i64>);
 
 async fn claim_row(pool: &crate::db::Pool, row: &InviteRow, sub: &str)
     -> Result<serde_json::Value, String> {
-    let (id, role, student_id, classroom_id, status, expires_at) = row;
+    let (id, role, student_id, classroom_id, status, expires_at, school_id) = row;
     if status != "pending" {
         return Err(format!("invite already {status}"));
     }
     if *expires_at <= auth::now() {
         return Err("invite has expired — ask for a fresh one".into());
     }
-    apply_invite(pool, role, *student_id, *classroom_id, sub).await?;
+    apply_invite(pool, role, *student_id, *classroom_id, *school_id, sub).await?;
     // Single-use: only the first claim wins the status flip.
     let flipped = sqlx::query(
         "UPDATE invites SET status = 'claimed', claimed_sub = $1, claimed_at = $2 \
@@ -1428,7 +1484,7 @@ pub async fn claim_invite(State(st): State<AppState>,
     // Token possession is the proof: it also covers the case
     // where the invitee's verified email differs from the invite.
     let row: Option<InviteRow> = sqlx::query_as(
-        "SELECT id, role_intent, student_id, classroom_id, status, expires_at \
+        "SELECT id, role_intent, student_id, classroom_id, status, expires_at, school_id \
          FROM invites WHERE token_hash = $1")
         .bind(auth::hash_token(b.token.trim()))
         .fetch_optional(&st.pool).await.ok().flatten();
@@ -1446,7 +1502,7 @@ pub async fn claim_matching_invites(pool: &crate::db::Pool, sub: &str,
     username: &str, email: &str, email_verified: bool) -> anyhow::Result<usize> {
     let email = email.trim().to_lowercase();
     let rows: Vec<InviteRow> = sqlx::query_as(
-        "SELECT id, role_intent, student_id, classroom_id, status, expires_at \
+        "SELECT id, role_intent, student_id, classroom_id, status, expires_at, school_id \
          FROM invites WHERE status = 'pending' AND expires_at > $1 AND ( \
            ($2 <> '' AND username = $2) OR ($3 <> '' AND email = $3))")
         .bind(auth::now())
@@ -1955,5 +2011,22 @@ mod tests {
             .bind(school_a).execute(&pool).await.unwrap();
         claim_pending_scopes(&pool, "sub-msk", "Ms.K").await;
         assert_eq!(teacher_school_ids(&pool, "sub-msk").await, vec![school_a]);
+        // Board admin appoints school admins only in own board;
+        // never board admins. School admin appoints nobody.
+        let st = AppState { pool: pool.clone(), secret: "test".into(),
+            auth: auth::AuthState::new(pool.clone(), auth::AuthConfig {
+                mode: auth::AuthMode::Standalone, issuer_url: String::new(),
+                internal_url: String::new(), client_id: "basecamp".into(),
+                client_secret: String::new(), public_url: String::new(),
+                cookie_secure: false }, "test".into()) };
+        assert!(can_assign_admin_scope(&st, &ba, "school_admin", school_a).await);
+        assert!(!can_assign_admin_scope(&st, &ba, "school_admin", school_b).await);
+        assert!(!can_assign_admin_scope(&st, &ba, "board_admin", school_a).await);
+        assert!(!can_assign_admin_scope(&st, &sa, "school_admin", school_b).await);
+        assert!(can_assign_admin_scope(&st, &site, "board_admin", 0).await);
+        // Teacher hire invite claim joins the named school.
+        apply_invite(&pool, "teacher", None, None, Some(school_b), "sub-new-teacher")
+            .await.unwrap();
+        assert_eq!(teacher_school_ids(&pool, "sub-new-teacher").await, vec![school_b]);
     }
 }
