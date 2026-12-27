@@ -217,7 +217,7 @@ const TABLES: &[TableSpec] = &[
             ("username", Text), ("display_name", Text), ("student_id", Int),
             ("classroom_id", Int), ("inviter_sub", Text), ("status", Text),
             ("expires_at", Int), ("created_at", Int), ("claimed_sub", Text),
-            ("claimed_at", Int),
+            ("claimed_at", Int), ("school_id", Int),
         ],
         order_by: "id",
         has_identity: true,
@@ -2009,7 +2009,8 @@ mod tests {
             include_str!("../migrations/sqlite/005_school_years.sql"),
             include_str!("../migrations/sqlite/006_classroom_status.sql"),
             include_str!("../migrations/sqlite/007_school_boards.sql"),
-            include_str!("../migrations/sqlite/008_closures.sql")));
+            include_str!("../migrations/sqlite/008_closures.sql"),
+            include_str!("../migrations/sqlite/009_teacher_hire_invites.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2018,7 +2019,8 @@ mod tests {
             include_str!("../migrations/postgres/005_school_years.sql"),
             include_str!("../migrations/postgres/006_classroom_status.sql"),
             include_str!("../migrations/postgres/007_school_boards.sql"),
-            include_str!("../migrations/postgres/008_closures.sql")));
+            include_str!("../migrations/postgres/008_closures.sql"),
+            include_str!("../migrations/postgres/009_teacher_hire_invites.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.

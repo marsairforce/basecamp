@@ -177,21 +177,26 @@ Two workflows:
 
 Taxonomy: **school board → school → classroom** (school year +
 teacher + school; the board is derived via the school, never
-stored twice). Settings → School boards | Schools (left tabs,
-board → schools breadcrumb): site admin creates boards; board
-admins manage schools/teachers/classrooms inside their board(s)
-only; school admins inside their school(s) only; teachers belong
-to school(s) many-to-many with a primary flag and pick the school
-when creating a classroom. Scope is assigned by site admin in
-Settings → Schools (pick a known user or name a Janus username —
-claimed at first login). A seeded Default School Board / Default
+stored twice). The view switcher names each admin surface:
+**Board admin** → School boards (New school on a board row) |
+Schools (edit schools, appoint school admins in the board) |
+School holidays; **School admin** → My school & teachers (hire a
+teacher: pick a known user, or invite by Janus username/email —
+claiming joins them to the school) | Classrooms | School
+holidays; **Settings** is site admin's everything view (profiles,
+boards, schools, holidays, school years, database). Site admin
+creates boards and assigns board scope in Settings → Schools;
+board admins assign school-admin scope inside their own board
+only. Teachers belong to school(s) many-to-many with a primary
+flag and pick the school when creating a classroom. A seeded Default School Board / Default
 School adopts pre-taxonomy classrooms so they keep working.
 Ledger rows snapshot school/board names as context; the record
 still belongs to the student across schools and years.
 
 ### School holidays and days left
 
-Settings → School holidays: closures by school year — date or
+Board admin / School admin / Settings → School holidays:
+closures by school year — date or
 range, name, kind (stat holiday / PA day / seasonal closure /
 other). Scope: province-wide (seeded Ontario holidays for
 2026-2027 as editable records, verified against Ontario Ministry
@@ -203,7 +208,8 @@ left** (weekdays minus closures, counting today if it is a school
 day, with the year's total) shows in student, parent, and teacher
 views.
 
-An **invite** is a pending association (role + student/classroom),
+An **invite** is a pending association (role + student/classroom,
+or school for a teacher hire),
 good for 14 days, single-use, revocable by the inviter. It claims
 automatically on the invitee's first Janus login when their
 *verified* email or their username matches, or via the invite link

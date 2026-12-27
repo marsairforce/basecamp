@@ -223,3 +223,20 @@ snapshotted on assignment rows as context.
   overlaps once) with unit tests; counting today if a school day.
 - Assign picker level filter is UI-only with a show-all override;
   nominal grade is adult-only and never enters student payloads.
+
+## Admin surfaces are named places (2026-12-26)
+
+- A role the switcher does not name is a role the user cannot
+  find: Board admin and School admin are switcher views with
+  breadcrumbs and left tabs (boards/schools/holidays;
+  school+teachers/classrooms/holidays), not hidden Settings
+  tabs. Settings stays site-admin everything. Site admin sees
+  all surfaces.
+- Board admin creates schools in their board and appoints
+  school admins there; school admin hires teachers into their
+  school (known user joins now, username/email invite carries
+  school intent and claiming joins). Server scope checks remain
+  the enforcement; hiding buttons is only discoverability.
+- Table headers and row cells are one contract — adding a
+  column means adding its cell in the same commit (teacher
+  classroom list shipped 7 headers over 5 cells once).
