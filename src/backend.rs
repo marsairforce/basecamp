@@ -142,7 +142,11 @@ const TABLES: &[TableSpec] = &[
     // (source + tombstone flags travel with the rows).
     TableSpec {
         name: "school_boards",
-        columns: &[("id", Int), ("name", Text), ("created_at", Int)],
+        columns: &[
+            ("id", Int), ("name", Text), ("created_at", Int), ("slug", Text),
+            ("description", Text), ("city", Text), ("address", Text),
+            ("phone", Text), ("email", Text), ("website", Text),
+        ],
         order_by: "id",
         has_identity: true,
     },
@@ -150,7 +154,9 @@ const TABLES: &[TableSpec] = &[
         name: "schools",
         columns: &[
             ("id", Int), ("board_id", Int), ("name", Text), ("city", Text),
-            ("address", Text), ("created_at", Int),
+            ("address", Text), ("created_at", Int), ("slug", Text),
+            ("description", Text), ("phone", Text), ("email", Text),
+            ("website", Text),
         ],
         order_by: "id",
         has_identity: true,
@@ -2010,7 +2016,8 @@ mod tests {
             include_str!("../migrations/sqlite/006_classroom_status.sql"),
             include_str!("../migrations/sqlite/007_school_boards.sql"),
             include_str!("../migrations/sqlite/008_closures.sql"),
-            include_str!("../migrations/sqlite/009_teacher_hire_invites.sql")));
+            include_str!("../migrations/sqlite/009_teacher_hire_invites.sql"),
+            include_str!("../migrations/sqlite/010_board_school_fields.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2020,7 +2027,8 @@ mod tests {
             include_str!("../migrations/postgres/006_classroom_status.sql"),
             include_str!("../migrations/postgres/007_school_boards.sql"),
             include_str!("../migrations/postgres/008_closures.sql"),
-            include_str!("../migrations/postgres/009_teacher_hire_invites.sql")));
+            include_str!("../migrations/postgres/009_teacher_hire_invites.sql"),
+            include_str!("../migrations/postgres/010_board_school_fields.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.

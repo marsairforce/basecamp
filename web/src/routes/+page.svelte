@@ -135,8 +135,15 @@
 	let boards = $state<any[]>([]);
 	let schools = $state<any[]>([]);
 	let taxonomyPeople = $state<any>({ people: [], teacher_schools: [], board_admins: [], school_admins: [] });
-	let boardForm = $state<any>({ id: 0, name: '' });
-	let schoolForm = $state<any>({ id: 0, board_id: 0, name: '', city: '', address: '' });
+	// Tombstone fields, same block for board and school:
+	// name, slug (blank = derive from name), description,
+	// city/address, phone, email, website.
+	const blankBoard = () => ({ id: 0, name: '', slug: '', description: '',
+		city: '', address: '', phone: '', email: '', website: '' });
+	const blankSchool = (board_id = 0) => ({ id: 0, board_id, name: '', slug: '',
+		description: '', city: '', address: '', phone: '', email: '', website: '' });
+	let boardForm = $state<any>(blankBoard());
+	let schoolForm = $state<any>(blankSchool());
 	let selectedBoardId = $state(0); // breadcrumb board -> schools
 	let scopeForm = $state<any>({ role: 'board_admin', sub: '', username: '', board_id: 0, school_id: 0 });
 	let closures = $state<any[]>([]);
@@ -1066,9 +1073,13 @@
 	async function saveBoard() {
 		await guard(async () => {
 			if (!boardForm.name.trim()) throw new Error('Give the board a name first.');
-			if (boardForm.id) await put(`/api/admin/boards/${boardForm.id}`, { name: boardForm.name.trim() });
-			else await post('/api/admin/boards', { name: boardForm.name.trim() });
-			boardForm = { id: 0, name: '' };
+			const body = { name: boardForm.name.trim(), slug: boardForm.slug.trim(),
+				description: boardForm.description.trim(), city: boardForm.city.trim(),
+				address: boardForm.address.trim(), phone: boardForm.phone.trim(),
+				email: boardForm.email.trim(), website: boardForm.website.trim() };
+			if (boardForm.id) await put(`/api/admin/boards/${boardForm.id}`, body);
+			else await post('/api/admin/boards', body);
+			boardForm = blankBoard();
 			await loadTaxonomy(); notice = 'School board saved.';
 		});
 	}
@@ -1081,11 +1092,14 @@
 	async function saveSchool() {
 		await guard(async () => {
 			const body = { board_id: Number(schoolForm.board_id), name: schoolForm.name.trim(),
-				city: schoolForm.city.trim(), address: schoolForm.address.trim() };
+				slug: schoolForm.slug.trim(), description: schoolForm.description.trim(),
+				city: schoolForm.city.trim(), address: schoolForm.address.trim(),
+				phone: schoolForm.phone.trim(), email: schoolForm.email.trim(),
+				website: schoolForm.website.trim() };
 			if (!body.name) throw new Error('Give the school a name first.');
 			if (schoolForm.id) await put(`/api/admin/schools/${schoolForm.id}`, body);
 			else await post('/api/admin/schools', body);
-			schoolForm = { id: 0, board_id: body.board_id, name: '', city: '', address: '' };
+			schoolForm = blankSchool(body.board_id);
 			await loadTaxonomy(); notice = 'School saved.';
 		});
 	}
@@ -1253,7 +1267,7 @@
 	}
 	function newSchoolForBoard(boardId: number) {
 		selectedBoardId = boardId;
-		schoolForm = { id: 0, board_id: boardId, name: '', city: '', address: '' };
+		schoolForm = blankSchool(boardId);
 		openSettingsTab('schools');
 	}
 	async function openAdminClassroom(id: number) {
@@ -2570,11 +2584,15 @@
 				<h2>School boards</h2>
 				<p class="muted">Board → school → classroom. Click a board to see its schools, or New school to create one in that board.</p>
 				<table>
-					<thead><tr><th>Board</th><th>Schools</th><th></th></tr></thead>
+					<thead><tr><th>Board</th><th>Slug</th><th>Schools</th><th>Contact</th><th></th></tr></thead>
 					<tbody>
 						{#each boards as b}
 							<tr class="clickable" onclick={() => { selectedBoardId = b.id; openSettingsTab('schools'); }}>
-								<td>{b.name}</td><td>{b.school_count}</td>
+								<td>{b.name}{#if b.description}<div class="muted">{b.description}</div>{/if}</td>
+								<td><code>{b.slug || '—'}</code></td><td>{b.school_count}</td>
+								<td>{#if b.email}<div>{b.email}</div>{/if}{#if b.phone}<div>{b.phone}</div>{/if}
+									{#if b.website}<div><a href={b.website} target="_blank" rel="noopener">{b.website.replace(/^https?:\/\//, '')}</a></div>{/if}
+									{#if !b.email && !b.phone && !b.website}—{/if}</td>
 								<td>
 									{#if b.can_admin}
 										<button onclick={(e) => { e.stopPropagation(); boardForm = { ...b }; }}>Edit board</button>
@@ -2592,10 +2610,17 @@
 					<h3>{boardForm.id ? 'Edit' : 'New'} school board</h3>
 					<div class="edit-form">
 						<label>Name <input bind:value={boardForm.name} /></label>
+						<label>Slug <input bind:value={boardForm.slug} placeholder="blank = from name" /></label>
+						<label class="wide">Description <textarea rows="2" bind:value={boardForm.description}></textarea></label>
+						<label>City <input bind:value={boardForm.city} /></label>
+						<label>Address <input bind:value={boardForm.address} /></label>
+						<label>Phone <input bind:value={boardForm.phone} /></label>
+						<label>Email <input bind:value={boardForm.email} /></label>
+						<label>Website <input bind:value={boardForm.website} placeholder="ocdsb.ca" /></label>
 					</div>
 					<div class="row">
 						<button class="primary" onclick={saveBoard}>Save board</button>
-						{#if boardForm.id}<button onclick={() => (boardForm = { id: 0, name: '' })}>Cancel edit</button>{/if}
+						{#if boardForm.id}<button onclick={() => (boardForm = blankBoard())}>Cancel edit</button>{/if}
 					</div>
 				{/if}
 				{#if hasRole('site_admin')}
@@ -2619,11 +2644,15 @@
 					<p class="muted"><button onclick={() => (selectedBoardId = 0)}>← All boards</button></p>
 				{/if}
 				<table>
-					<thead><tr><th>School</th><th>Board</th><th>City</th><th>Classrooms</th><th>Teachers</th><th></th></tr></thead>
+					<thead><tr><th>School</th><th>Slug</th><th>Board</th><th>City</th><th>Contact</th><th>Classrooms</th><th>Teachers</th><th></th></tr></thead>
 					<tbody>
 						{#each schools.filter((s: any) => !selectedBoardId || s.board_id === selectedBoardId) as s}
 							<tr class="clickable" onclick={() => { if (s.can_admin) schoolForm = { ...s }; }}>
-								<td>{s.name}</td><td>{s.board_name}</td><td>{s.city || '—'}</td>
+								<td>{s.name}{#if s.description}<div class="muted">{s.description}</div>{/if}</td>
+								<td><code>{s.slug || '—'}</code></td><td>{s.board_name}</td><td>{s.city || '—'}</td>
+								<td>{#if s.email}<div>{s.email}</div>{/if}{#if s.phone}<div>{s.phone}</div>{/if}
+									{#if s.website}<div><a href={s.website} target="_blank" rel="noopener">{s.website.replace(/^https?:\/\//, '')}</a></div>{/if}
+									{#if !s.email && !s.phone && !s.website}—{/if}</td>
 								<td>{s.classroom_count}</td><td>{s.teacher_count}</td>
 								<td>{#if s.can_admin}
 									<button onclick={(e) => { e.stopPropagation(); schoolForm = { ...s }; }}>Edit school</button>
@@ -2647,13 +2676,18 @@
 						</select>
 					</label>
 					<label>Name <input bind:value={schoolForm.name} /></label>
+					<label>Slug <input bind:value={schoolForm.slug} placeholder="blank = from name" /></label>
+					<label class="wide">Description <textarea rows="2" bind:value={schoolForm.description}></textarea></label>
 					<label>City <input bind:value={schoolForm.city} /></label>
 					<label>Address <input bind:value={schoolForm.address} /></label>
+					<label>Phone <input bind:value={schoolForm.phone} /></label>
+					<label>Email <input bind:value={schoolForm.email} /></label>
+					<label>Website <input bind:value={schoolForm.website} /></label>
 				</div>
 				<div class="row">
 					<button class="primary" onclick={saveSchool}>Save school</button>
 					{#if schoolForm.id}
-						<button onclick={() => (schoolForm = { id: 0, board_id: schoolForm.board_id, name: '', city: '', address: '' })}>Cancel edit</button>
+						<button onclick={() => (schoolForm = blankSchool(schoolForm.board_id))}>Cancel edit</button>
 					{/if}
 				</div>
 				{/if}
