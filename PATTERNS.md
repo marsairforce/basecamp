@@ -321,3 +321,22 @@ vBulletin-style forum (not PHP). Both absorbed into Basecamp as
   delete, flags). Students own class only, parents own child's
   class. Markdown-lite, HTML escaped. Migration 015, wizard
   copies forum tables (chat has no tables to copy).
+
+## Trail Check + frontier defaults (2026-12-26)
+
+- Trail Check is the arena diagnostic: 18 adaptive items per
+  subject, staircase up/down with shrinking step at reversals,
+  level estimate (grade decimal) + confidence band stored per
+  run (`arena_runs`, migration 016), line chart over time for
+  student (growth framing, no grade label) and parent/teacher
+  (grade estimate named). No coins, arena never writes
+  mastery. Run state is a signed token bound to the student;
+  only completed runs persist.
+- Latest Trail Check level per subject sets the frontier
+  estimate: daily plan fills up to 3 frontier sets per goal
+  subject nearest that level (round-robin, Recommended shelf
+  excluded — assigned work stays distinct), and Pick anything
+  defaults to frontier-appropriate skills (unlocked, near the
+  level, or solid for review) in a big-row table
+  Skill | Subject | State | Best | Start, sortable, subject/
+  state/search filters, Show more reveals everything.

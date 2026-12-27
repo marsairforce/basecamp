@@ -1848,6 +1848,67 @@ pub fn streak(days: &[i64], today: i64) -> i64 {
     count
 }
 
+// ---------- Trail Check (arena diagnostic) ----------
+//
+// Adaptive staircase, IXL-arena style: start near the student's
+// frontier, ask one item at a time from skills across grades,
+// step up on correct and down on wrong, shrinking the step at
+// each reversal so the estimate settles. The result is a level
+// on the curriculum number line (grade decimal) with an honest
+// confidence band — an estimate, never a label. No coins, and
+// arena answers never write mastery: assessment must not be
+// farmable, and one diagnostic must not overwrite practice.
+
+pub const ARENA_ITEMS: usize = 18;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaState {
+    /// Current level estimate (grade decimal, 0.5..=12.5).
+    pub level: f64,
+    pub step: f64,
+    pub asked: usize,
+    pub correct: usize,
+    /// Direction of last move: 1 up, -1 down, 0 none yet.
+    pub last_dir: i64,
+    pub reversals: usize,
+}
+
+impl ArenaState {
+    pub fn new(start_level: f64) -> Self {
+        ArenaState {
+            level: start_level.clamp(0.5, 12.5),
+            step: 1.5,
+            asked: 0,
+            correct: 0,
+            last_dir: 0,
+            reversals: 0,
+        }
+    }
+    /// Nominal grade of the next item to ask.
+    pub fn item_grade(&self) -> i64 {
+        (self.level.round() as i64).clamp(1, 12)
+    }
+    pub fn record(&mut self, correct: bool) {
+        self.asked += 1;
+        if correct { self.correct += 1; }
+        let dir: i64 = if correct { 1 } else { -1 };
+        if self.last_dir != 0 && dir != self.last_dir {
+            self.reversals += 1;
+            self.step = (self.step * 0.65).max(0.25);
+        }
+        self.last_dir = dir;
+        self.level = (self.level + dir as f64 * self.step).clamp(0.5, 12.5);
+    }
+    pub fn done(&self) -> bool { self.asked >= ARENA_ITEMS }
+    /// (level, band_low, band_high). Band widens when the run
+    /// barely reversed (estimate still travelling) and never
+    /// claims more precision than ~half a grade.
+    pub fn estimate(&self) -> (f64, f64, f64) {
+        let half = (self.step * 1.2).clamp(0.45, 1.5);
+        (self.level, (self.level - half).max(0.5), (self.level + half).min(12.5))
+    }
+}
+
 // ---------- template registry: the content model ----------
 //
 // A TEMPLATE is code: an activity type (how the student answers:
@@ -2791,6 +2852,32 @@ mod tests {
                 .filter(|c| grade("secret", &it.token, c).unwrap().0).count();
             assert_eq!(wins, 1);
         }
+    }
+
+    #[test]
+    fn arena_staircase_converges() {
+        // Simulated student: reliably correct at/below true
+        // level, wrong above it. From a grade-4 start the
+        // staircase must find ~6.3 and ~2.2 within a grade.
+        for true_level in [6.3, 2.2, 9.8] {
+            let mut st = ArenaState::new(4.0);
+            while !st.done() {
+                let g = st.item_grade() as f64;
+                st.record(g <= true_level);
+            }
+            let (level, lo, hi) = st.estimate();
+            assert!((level - true_level).abs() <= 1.0,
+                "true {true_level} estimated {level}");
+            assert!(lo <= level && level <= hi && hi - lo >= 0.8);
+            assert_eq!(st.asked, ARENA_ITEMS);
+        }
+        // All correct climbs, all wrong descends, bounds hold.
+        let mut up = ArenaState::new(11.0);
+        while !up.done() { up.record(true); }
+        assert!(up.level <= 12.5 && up.level > 11.0);
+        let mut down = ArenaState::new(2.0);
+        while !down.done() { down.record(false); }
+        assert!(down.level >= 0.5 && down.level < 2.0);
     }
 
 }

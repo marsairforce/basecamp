@@ -214,6 +214,56 @@
 	// student
 	let home = $state<any>(null);
 	let store = $state<any>(null);
+	// Trail Check (arena diagnostic) + Pick anything table
+	let arenaSubject = $state('mathematics');
+	let arenaResult = $state<any>(null);
+	let pickSubject = $state('all');
+	let pickState = $state('all');
+	let pickSearch = $state('');
+	let pickShowMore = $state(false);
+	let pickSort = $state('frontier');
+	let pickSortDir = $state(1);
+	function pickRows() {
+		let rows = (home?.pick_anything ?? []).filter((r: any) =>
+			(pickShowMore || r.appropriate)
+			&& (pickSubject === 'all' || r.subject === pickSubject)
+			&& (pickState === 'all' || r.state === pickState
+				|| (pickState === 'learning' && ['practising','introduced','shaky'].includes(r.state)))
+			&& (!pickSearch || r.name.toLowerCase().includes(pickSearch.toLowerCase())));
+		const key = (r: any) => pickSort === 'name' ? r.name
+			: pickSort === 'subject' ? r.subject
+			: pickSort === 'state' ? r.state
+			: pickSort === 'best' ? (r.best_accuracy ?? -1)
+			: (r.appropriate ? 0 : 1);
+		return rows.sort((a: any, b: any) => {
+			const ka = key(a), kb = key(b);
+			return (ka < kb ? -1 : ka > kb ? 1 : a.name.localeCompare(b.name)) * pickSortDir;
+		});
+	}
+	function pickSortBy(col: string) {
+		if (pickSort === col) pickSortDir = -pickSortDir;
+		else { pickSort = col; pickSortDir = 1; }
+	}
+	function subjectLabel(slug: string) {
+		const sub = (home?.subjects ?? []).find((x: any) => x.slug === slug);
+		return sub ? `${sub.icon} ${sub.name}` : slug;
+	}
+	function arenaSeries(runs: any[]) {
+		const by: Record<string, any[]> = {};
+		for (const r of runs ?? []) (by[r.subject] ??= []).push(r);
+		return Object.entries(by).map(([subject, rs]) => ({ subject, runs: rs }));
+	}
+	function arenaPoints(rs: any[]) {
+		const t0 = Math.min(...rs.map((r: any) => r.finished_at));
+		const t1 = Math.max(...rs.map((r: any) => r.finished_at), t0 + 86400);
+		return rs.map((r: any) => ({
+			...r,
+			x: 40 + ((r.finished_at - t0) / (t1 - t0)) * 520,
+			y: 170 - (r.level / 12.5) * 150,
+			yLo: 170 - (r.band_low / 12.5) * 150,
+			yHi: 170 - (r.band_high / 12.5) * 150
+		}));
+	}
 
 	// parent / teacher
 	let parentData = $state<any>(null);
@@ -687,7 +737,34 @@
 		});
 	}
 
+	async function startArena() {
+		await guard(async () => {
+			const data = await post('/api/student/arena/start', { subject: arenaSubject });
+			playing = { arena: true, runToken: data.run_token, subject: data.subject,
+				skill: { name: '🧭 Trail Check' }, items: [data.item],
+				asked: data.asked, total: data.total };
+			idx = 0; results = []; feedback = null; tries = 0;
+			arenaResult = null; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
+			resetTyping(data.item);
+			itemStart = Date.now();
+			if (data.item?.kind === 'number-line') {
+				lineValue = Math.round((data.item.line_min + data.item.line_max) / 2);
+			}
+			view = 'player';
+		});
+	}
+
 	async function submit(response: string) {
+		if (playing?.arena) {
+			if (!item || feedback?.done) return;
+			await guard(async () => {
+				const graded = await post('/api/student/arena/answer', {
+					run_token: playing.runToken, item_token: item.token, response });
+				feedback = { ...graded, done: true };
+				playing = { ...playing, next: graded };
+			});
+			return;
+		}
 		if (!item || feedback?.correct) return;
 		await guard(async () => {
 			// Sight-word exact-case option is a client-side stricter check
@@ -721,6 +798,26 @@
 	}
 
 	async function nextItem() {
+		if (playing?.arena) {
+			const graded = playing.next;
+			feedback = null; tries = 0; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
+			if (graded.done) {
+				arenaResult = graded.result;
+				if (home) home = { ...home, arena_runs: graded.runs };
+				playing = null;
+				view = 'arena-result';
+				return;
+			}
+			playing = { ...playing, runToken: graded.run_token, items: [graded.item],
+				asked: graded.asked, total: graded.total, next: null };
+			idx = 0;
+			resetTyping(graded.item);
+			itemStart = Date.now();
+			if (graded.item?.kind === 'number-line') {
+				lineValue = Math.round((graded.item.line_min + graded.item.line_max) / 2);
+			}
+			return;
+		}
 		feedback = null; tries = 0; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
 		wordHidden = false;
 		if (idx + 1 < playing.items.length) {
@@ -1949,6 +2046,39 @@
 		It is a filter, not a rule — foundations backfill stays available.</p>
 {/snippet}
 
+{#snippet arenaChart(runs: any[], adult: boolean)}
+	<!-- Trail Check growth: level on the curriculum number line
+	     over time, confidence band as whiskers. Student view is
+	     growth-framed; adult view names the grade estimate. -->
+	{#if runs?.length}
+		{#each arenaSeries(runs) as series}
+			{@const pts = arenaPoints(series.runs)}
+			<p><strong>{adult ? series.subject : '🧭 Your trail'}</strong>
+				{#if adult}<span class="muted">latest level
+					{pts[pts.length - 1].level.toFixed(1)}
+					(band {pts[pts.length - 1].band_low.toFixed(1)}–{pts[pts.length - 1].band_high.toFixed(1)})</span>{/if}</p>
+			<svg viewBox="0 0 600 190" style="width:100%;max-width:640px" role="img"
+				aria-label="Trail Check growth chart for {series.subject}">
+				{#each [1, 4, 7, 10, 12] as g}
+					<line x1="40" x2="560" y1={170 - (g / 12.5) * 150} y2={170 - (g / 12.5) * 150}
+						stroke="currentColor" opacity="0.15" />
+					{#if adult}<text x="8" y={174 - (g / 12.5) * 150} fill="currentColor" opacity="0.6" font-size="11">{g}</text>{/if}
+				{/each}
+				{#if pts.length > 1}
+					<polyline fill="none" stroke="#f2a541" stroke-width="3"
+						points={pts.map((pt: any) => `${pt.x},${pt.y}`).join(' ')} />
+				{/if}
+				{#each pts as pt}
+					<line x1={pt.x} x2={pt.x} y1={pt.yHi} y2={pt.yLo} stroke="#f2a541" opacity="0.5" stroke-width="3" />
+					<circle cx={pt.x} cy={pt.y} r="6" fill="#f2a541" />
+					<text x={pt.x} y="188" fill="currentColor" opacity="0.6" font-size="10" text-anchor="middle">
+						{new Date(pt.finished_at * 1000).toLocaleDateString()}</text>
+				{/each}
+			</svg>
+		{/each}
+	{/if}
+{/snippet}
+
 {#snippet reportCard(c: any)}
 	<!-- Bank-ledger report card: one chronological table of
 	     assigned (pending or attempted) and self/plan sets.
@@ -1990,6 +2120,14 @@
 				before they are attempted; self-picked sets land here too.</p>
 		{/if}
 	</div>
+	{#if c.analytics.arena_runs?.length}
+	<div class="panel">
+		<h2>🧭 Trail Check growth</h2>
+		<p class="muted">Adaptive diagnostic level (grade estimate) over time.
+			No coins, mastery untouched — assessment only.</p>
+		{@render arenaChart(c.analytics.arena_runs, true)}
+	</div>
+	{/if}
 	<div class="panel">
 		<h2>Coverage</h2>
 		<div class="row">
@@ -2460,10 +2598,10 @@
 	<div class="panel player">
 		<div class="row" style="justify-content:space-between">
 			<strong>{playing.skill.name}</strong>
-			<span class="muted">{idx + 1} of {playing.items.length}</span>
+			<span class="muted">{playing.arena ? `${(playing.asked ?? 0) + 1} of ${playing.total}` : `${idx + 1} of ${playing.items.length}`}</span>
 			<button onclick={cancelSet}>✕ Cancel</button>
 		</div>
-		<div class="progress"><div style="width:{(idx / playing.items.length) * 100}%"></div></div>
+		<div class="progress"><div style="width:{playing.arena ? ((playing.asked ?? 0) / playing.total) * 100 : (idx / playing.items.length) * 100}%"></div></div>
 
 		<p class="prompt" class:mono={item.prompt.includes('─')}>{item.prompt}</p>
 		{@render figureSvg(item.figure ?? '')}
@@ -2698,7 +2836,7 @@
 				<p>{feedback.explanation}</p>
 				{#if feedback.done}
 					<button class="primary big" onclick={nextItem}>
-						{idx + 1 < playing.items.length ? 'Next ▶' : 'Finish 🏁'}
+						{playing.arena ? (feedback.done && playing.next?.done ? 'See my trail 🧭' : 'Next ▶') : idx + 1 < playing.items.length ? 'Next ▶' : 'Finish 🏁'}
 					</button>
 				{:else}
 					<p class="muted">Have another try.</p>
@@ -2749,6 +2887,24 @@
 {:else if view === 'chat' && chatRoom}
 	<PracticeChat room={chatRoom} onclose={closeChat} />
 
+{:else if view === 'arena-result' && arenaResult}
+	<div class="panel" style="text-align:center">
+		<h1>🧭 Trail Check complete</h1>
+		<p>Great exploring! You answered {arenaResult.correct_count} of {arenaResult.items}.
+			This was a check, not a test — no capers, nothing lost, and it helps
+			Basecamp pick the right next steps for you.</p>
+		{@render arenaChart(home?.arena_runs ?? [], false)}
+		{#if arenaResult.frontier?.length}
+			<h2>Good next steps on your trail</h2>
+			<div class="row" style="justify-content:center">
+				{#each arenaResult.frontier as f}
+					<button class="primary big" onclick={() => startSet(f.slug, false)}>▶ {f.name}</button>
+				{/each}
+			</div>
+		{/if}
+		<p><button class="big" onclick={loadStudent}>Back to basecamp</button></p>
+	</div>
+
 {:else if view === 'student' && home}
 	<div class="row" style="justify-content:space-between">
 		<h1>🏕️ Today’s expedition</h1>
@@ -2794,14 +2950,67 @@
 			{#each home.badges as b}<span class="chip solid">🏅 {b.name}</span>{/each}
 		</div>
 	{/if}
-	<h2>Pick anything</h2>
-	<div class="row">
-		{#each home.pick_anything as s}
-			<button onclick={() => startSet(s.slug, false)}>
-				{s.name} <span class="chip {s.state}">{s.state}</span>
-			</button>
-		{/each}
+	<div class="panel">
+		<h2>🧭 Trail Check</h2>
+		<p class="muted">A short exploring check — questions get easier or harder
+			as you go, so Basecamp can find your trail. No capers, no losing:
+			it just helps pick good next steps.</p>
+		<div class="row">
+			<label>Subject
+				<select bind:value={arenaSubject}>
+					{#each home.subjects ?? [] as sub}
+						<option value={sub.slug}>{sub.icon} {sub.name}</option>
+					{/each}
+				</select>
+			</label>
+			<button class="primary big" onclick={startArena}>🧭 Start Trail Check</button>
+		</div>
+		{@render arenaChart(home.arena_runs ?? [], false)}
 	</div>
+	<h2>Pick anything</h2>
+	<p class="muted">Showing skills on your trail first.
+		<button onclick={() => (pickShowMore = !pickShowMore)}>
+			{pickShowMore ? 'Show my trail only' : 'Show more (everything)'}</button></p>
+	<div class="row">
+		<label>Subject
+			<select bind:value={pickSubject}>
+				<option value="all">All subjects</option>
+				{#each home.subjects ?? [] as sub}
+					<option value={sub.slug}>{sub.icon} {sub.name}</option>
+				{/each}
+			</select>
+		</label>
+		<label>State
+			<select bind:value={pickState}>
+				<option value="all">All</option>
+				<option value="unseen">Unseen</option>
+				<option value="learning">Learning</option>
+				<option value="solid">Solid</option>
+			</select>
+		</label>
+		<label>Search <input bind:value={pickSearch} placeholder="skill name" /></label>
+	</div>
+	<div class="table-scroll"><table class="pick-table">
+		<thead><tr>
+			<th><button onclick={() => pickSortBy('name')}>Skill {pickSort === 'name' ? (pickSortDir > 0 ? '▲' : '▼') : ''}</button></th>
+			<th><button onclick={() => pickSortBy('subject')}>Subject {pickSort === 'subject' ? (pickSortDir > 0 ? '▲' : '▼') : ''}</button></th>
+			<th><button onclick={() => pickSortBy('state')}>State {pickSort === 'state' ? (pickSortDir > 0 ? '▲' : '▼') : ''}</button></th>
+			<th><button onclick={() => pickSortBy('best')}>Best {pickSort === 'best' ? (pickSortDir > 0 ? '▲' : '▼') : ''}</button></th>
+			<th></th>
+		</tr></thead>
+		<tbody>
+			{#each pickRows() as s}
+				<tr>
+					<td><strong>{s.name}</strong>{#if s.appropriate} <span class="chip solid">on your trail</span>{/if}</td>
+					<td>{subjectLabel(s.subject)}</td>
+					<td><span class="chip {s.state}">{s.state === 'practising' || s.state === 'introduced' || s.state === 'shaky' ? 'learning' : s.state}</span></td>
+					<td>{s.best_accuracy == null ? '—' : Math.round(s.best_accuracy * 100) + '%'}</td>
+					<td><button class="primary big" onclick={() => startSet(s.slug, false)}>▶ Start</button></td>
+				</tr>
+			{/each}
+		</tbody>
+	</table></div>
+	{#if !pickRows().length}<p class="muted">Nothing matches — try Show more or clear the search.</p>{/if}
 
 {:else if view === 'store' && store}
 	<div class="row" style="justify-content:space-between">
@@ -4851,6 +5060,9 @@
 	.login-panel { scroll-margin-top: 4.5rem; }
 	.login-panel:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.player { max-width: 760px; margin: 0 auto; }
+	/* Pick anything: student-friendly big rows, not card piles. */
+	.pick-table td, .pick-table th { padding: 0.85rem 0.7rem; font-size: 1.05rem; }
+	.pick-table tbody tr:hover { background: var(--panel-2); }
 	.prompt { font-size: 1.7rem; font-weight: 650; white-space: pre-wrap; margin: 1.2rem 0; }
 	.prompt.mono { font-family: ui-monospace, monospace; letter-spacing: 0.08em; line-height: 1.35; }
 	.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.7rem; }
