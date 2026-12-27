@@ -474,6 +474,12 @@ struct ItemResult {
     hints: i64,
     ms: i64,
     misconception: String,
+    /// Typing items only: words per minute + keystroke accuracy
+    /// (0..1) for this item; absent/0 for everything else.
+    #[serde(default)]
+    wpm: f64,
+    #[serde(default)]
+    typing_accuracy: f64,
 }
 
 async fn set_complete(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
@@ -489,6 +495,16 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     let accuracy = first_correct as f64 / items as f64;
     let avg_ms = (body.results.iter().map(|r| r.ms.clamp(0, 120_000)).sum::<i64>()
         / items as i64).max(1);
+    // Typing set metrics: mean of per-item WPM/accuracy over
+    // items that reported them (0 = not a typing set).
+    let typing_items: Vec<&ItemResult> = body.results.iter()
+        .filter(|r| r.wpm > 0.0 || r.typing_accuracy > 0.0).collect();
+    let typing_wpm = if typing_items.is_empty() { 0.0 } else {
+        typing_items.iter().map(|r| r.wpm.clamp(0.0, 300.0)).sum::<f64>()
+            / typing_items.len() as f64 };
+    let typing_accuracy = if typing_items.is_empty() { 0.0 } else {
+        typing_items.iter().map(|r| r.typing_accuracy.clamp(0.0, 1.0)).sum::<f64>()
+            / typing_items.len() as f64 };
     let t = auth::now();
     // Ledger linkage: an explicit recommendation wins; otherwise a
     // pending assignment for this skill is fulfilled by this set
@@ -565,7 +581,7 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         accuracy, avg_ms, best.0, best.1, best.2, best.3, already_solid);
     sqlx::query(
         "INSERT INTO module_best (student_id, skill, best_accuracy, best_avg_ms, \
-         coins_paid, speed_bonus_paid) VALUES ($1, $2, $3, $4, $5, $6) \
+         coins_paid, speed_bonus_paid, best_wpm) VALUES ($1, $2, $3, $4, $5, $6, $9) \
          ON CONFLICT(student_id, skill) DO UPDATE SET \
          best_accuracy = CASE WHEN excluded.best_accuracy > module_best.best_accuracy \
              THEN excluded.best_accuracy ELSE module_best.best_accuracy END, \
@@ -573,11 +589,18 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
              (module_best.best_avg_ms = 0 OR excluded.best_avg_ms < module_best.best_avg_ms) \
              THEN excluded.best_avg_ms ELSE module_best.best_avg_ms END, \
          coins_paid = module_best.coins_paid + $7, \
-         speed_bonus_paid = module_best.speed_bonus_paid + $8",
+         speed_bonus_paid = module_best.speed_bonus_paid + $8, \
+         best_wpm = CASE WHEN excluded.best_wpm > module_best.best_wpm \
+             THEN excluded.best_wpm ELSE module_best.best_wpm END",
     ).bind(student_id).bind(&skill.slug).bind(accuracy).bind(avg_ms)
     .bind(coin_delta - speed_bonus).bind(speed_bonus)
-    .bind(coin_delta - speed_bonus).bind(speed_bonus)
+    .bind(coin_delta - speed_bonus).bind(speed_bonus).bind(typing_wpm)
     .execute(&st.pool).await.map_err(db_err)?;
+    let best_wpm: f64 = sqlx::query_scalar(
+        "SELECT CAST(COALESCE(best_wpm, 0) AS DOUBLE PRECISION) FROM module_best \
+         WHERE student_id = $1 AND skill = $2",
+    ).bind(student_id).bind(&skill.slug).fetch_optional(&st.pool).await
+        .ok().flatten().unwrap_or(typing_wpm);
     let mut coins_earned = 0i64;
     let mut award = |delta: i64, reason: String, ref_: String| {
         coins_earned += delta;
@@ -613,11 +636,12 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
     }
     let set_id: i64 = sqlx::query_scalar(
         "INSERT INTO sets_completed (student_id, skill, subject, items, accuracy, \
-         avg_ms, coins, credit_minutes, created_at, day, source, recommendation_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
+         avg_ms, coins, credit_minutes, created_at, day, source, recommendation_id, \
+         typing_wpm, typing_accuracy) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
     ).bind(student_id).bind(&skill.slug).bind(&skill.subject).bind(items as i64)
     .bind(accuracy).bind(avg_ms).bind(coin_delta).bind(credit).bind(t).bind(auth::today())
-    .bind(&source).bind(recommendation_id)
+    .bind(&source).bind(recommendation_id).bind(typing_wpm).bind(typing_accuracy)
     .fetch_one(&st.pool).await.map_err(db_err)?;
     if recommendation_id > 0 {
         let _ = sqlx::query(
@@ -676,6 +700,9 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         "streak": streak_of(&st.pool, student_id).await,
         "backfill": backfill,
         "credit_minutes": credit,
+        "typing_wpm": typing_wpm,
+        "typing_accuracy": typing_accuracy,
+        "best_wpm": best_wpm,
     })))
 }
 
@@ -820,6 +847,7 @@ struct RecRow {
 struct SetRow {
     id: i64, skill: String, items: i64, accuracy: f64,
     avg_ms: i64, created_at: i64, source: String, recommendation_id: i64,
+    typing_wpm: f64, typing_accuracy: f64,
 }
 
 fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
@@ -847,6 +875,8 @@ fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
             "attempted_at": attempted_at,
             "duration_ms": set.map(|x| x.avg_ms * x.items),
             "score": set.map(|x| x.accuracy),
+            "typing_wpm": set.filter(|x| x.typing_wpm > 0.0).map(|x| x.typing_wpm),
+            "typing_accuracy": set.filter(|x| x.typing_accuracy > 0.0).map(|x| x.typing_accuracy),
             "items": set.map(|x| x.items),
             "correct": set.map(|x| (x.accuracy * x.items as f64).round() as i64),
             "status": status,
@@ -869,6 +899,8 @@ fn derive_ledger(recs: &[RecRow], sets: &[SetRow],
             "attempted_at": set.created_at,
             "duration_ms": set.avg_ms * set.items,
             "score": set.accuracy,
+            "typing_wpm": if set.typing_wpm > 0.0 { Some(set.typing_wpm) } else { None },
+            "typing_accuracy": if set.typing_accuracy > 0.0 { Some(set.typing_accuracy) } else { None },
             "items": set.items,
             "correct": (set.accuracy * set.items as f64).round() as i64,
             "status": "done",
@@ -937,16 +969,25 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         note: r.4, done: r.5 == 1, created_at: r.6, done_at: r.7, set_id: r.8,
         classroom_name: r.9, school_year_label: r.10, school_name: r.11, board_name: r.12,
     }).collect();
-    let set_rows: Vec<(i64, String, i64, f64, i64, i64, String, i64)> =
+    let set_rows: Vec<(i64, String, i64, f64, i64, i64, String, i64, f64, f64)> =
         sqlx::query_as(
             "SELECT id, skill, items, CAST(accuracy AS DOUBLE PRECISION), \
-             avg_ms, created_at, source, recommendation_id FROM sets_completed \
+             avg_ms, created_at, source, recommendation_id, \
+             CAST(COALESCE(typing_wpm, 0) AS DOUBLE PRECISION), \
+             CAST(COALESCE(typing_accuracy, 0) AS DOUBLE PRECISION) \
+             FROM sets_completed \
              WHERE student_id = $1 ORDER BY created_at DESC LIMIT 200",
         ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let ledger_sets: Vec<SetRow> = set_rows.into_iter().map(|r| SetRow {
         id: r.0, skill: r.1, items: r.2, accuracy: r.3, avg_ms: r.4,
         created_at: r.5, source: r.6, recommendation_id: r.7,
+        typing_wpm: r.8, typing_accuracy: r.9,
     }).collect();
+    // Best WPM per skill for detail/coverage display.
+    let best_wpms: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT skill, CAST(COALESCE(best_wpm, 0) AS DOUBLE PRECISION) \
+         FROM module_best WHERE student_id = $1 AND best_wpm > 0",
+    ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let ledger = derive_ledger(&recs, &ledger_sets, &|slug| {
         skills.iter().find(|s| s.slug == slug)
             .map(|s| (s.name.clone(), s.subject.clone()))
@@ -982,6 +1023,9 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         "sets_completed": sets,
         "credit_minutes_total": minutes,
         "solid_count": mastery.values().filter(|m| *m == "solid").count(),
+        "best_wpm": best_wpms.iter().map(|(skill, wpm)|
+            (skill.clone(), serde_json::json!(wpm)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
     })
 }
 
@@ -1804,6 +1848,9 @@ async fn ensure_curriculum(pool: &Pool) {
         ("music", 1, 8, "Elements of Music", "", "Music elements (The Arts, Grades 1–8)",
          "• Pitch, rhythm/duration, dynamics, timbre, texture, form\n• Reading notation grows from simple patterns upward\n• Ontario files music under The Arts; Basecamp keeps it a subject",
          "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-arts", 0),
+        ("computer-studies", 1, 9, "Digital Literacy", "", "Digital literacy and keyboarding (Grades 1–9)",
+         "• Keyboarding grows home row → reach rows → words → sentences; accuracy first, speed follows\n• Files/folders, internet safety, unplugged coding patterns, spreadsheet cells\n• Recommended external practice: Typing Jungle (edclub) — a full gamified typing course; Basecamp links out rather than copying it: https://www.edclub.com/library/typing-jungle",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-mathematics", 0),
         ("music", 9, 9, "Elements of Music (AMI1O)", "", "AMI1O music (Grade 9)",
          "• Creating, performing and responding with the elements of music\n• Notation, terminology and listening analysis\n• Code detail unverified — check the official document",
          "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-arts", 0),
@@ -2593,7 +2640,7 @@ mod ledger_tests {
         SetRow {
             id, skill: "bonds".into(), items: 10, accuracy: 0.8,
             avg_ms: 3000, created_at: at, source: source.into(),
-            recommendation_id: rec_id,
+            recommendation_id: rec_id, typing_wpm: 0.0, typing_accuracy: 0.0,
         }
     }
     fn name(_: &str) -> (String, String) {

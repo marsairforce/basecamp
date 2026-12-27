@@ -84,6 +84,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
             }
         }
         "entry-word" => resp.eq_ignore_ascii_case(&p.answer),
+        "typing" => typing_score(&p.answer, resp).0 >= 85.0,
         "number-line" => resp
             .parse::<i64>()
             .map(|a| (a - p.answer.parse::<i64>().unwrap_or(0)).abs() <= p.tolerance)
@@ -120,7 +121,12 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     } else {
         "wrong-choice".to_string()
     };
-    let explanation = if p.kind == "map-label" || p.kind == "map-colour" || p.kind == "sort-columns" {
+    let explanation = if p.kind == "typing" {
+        let (acc, wpm, errors) = typing_score(&p.answer, resp);
+        format!("Accuracy {acc:.0}% · {wpm:.0} words per minute · {errors} wrong key{}. {}",
+            if errors == 1 { "" } else { "s" },
+            if acc >= 85.0 { "Steady fingers!" } else { "Slow down a little — accuracy first, speed follows." })
+    } else if p.kind == "map-label" || p.kind == "map-colour" || p.kind == "sort-columns" {
         // Score per label in the explanation even though the item
         // counts correct only when every label lands home.
         let want: serde_json::Value = serde_json::from_str(&p.answer).unwrap_or_default();
@@ -645,6 +651,87 @@ pub fn counting_pictures(n: i64, glyph: &str) -> String {
     rows.join("\n")
 }
 
+/// Score a typing response. Response JSON from the player:
+/// {"text": "...", "errors": n, "ms": n}; plain text also
+/// accepted (errors derived from mismatched characters).
+/// Returns (accuracy %, words per minute, wrong keys).
+/// Accuracy counts every keystroke: correct chars over
+/// correct + wrong, so mashing keys cannot farm a pass.
+pub fn typing_score(target: &str, response: &str) -> (f64, f64, i64) {
+    let (text, mut errors, ms) =
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(response) {
+            (v["text"].as_str().unwrap_or("").to_string(),
+             v["errors"].as_i64().unwrap_or(0),
+             v["ms"].as_f64().unwrap_or(0.0))
+        } else { (response.to_string(), 0, 0.0) };
+    let matched = target.chars().zip(text.chars())
+        .filter(|(a, b)| a == b).count() as i64;
+    if errors == 0 && text != target {
+        errors = (target.chars().count() as i64 - matched).abs()
+            + (text.chars().count() as i64 - target.chars().count() as i64).abs();
+    }
+    let total = matched + errors;
+    let acc = if total == 0 { 0.0 } else { matched as f64 * 100.0 / total as f64 };
+    // Standard WPM: (correct chars / 5) per minute.
+    let wpm = if ms > 1000.0 { (matched as f64 / 5.0) / (ms / 60000.0) } else { 0.0 };
+    (acc, wpm, errors)
+}
+
+const TYPING_WORDS: &[&str] = &[
+    "cat", "dog", "sun", "fish", "bird", "tree", "book", "rain", "snow",
+    "apple", "happy", "jump", "quick", "brown", "fox", "lazy", "water",
+    "house", "school", "friend", "garden", "winter", "summer", "purple",
+    "orange", "banana", "monkey", "turtle", "rocket", "castle", "bridge",
+];
+const TYPING_SENTENCES: &[&str] = &[
+    "The cat sat on the mat.",
+    "We went to the park today.",
+    "My dog likes to run and jump.",
+    "The sun is warm in the summer.",
+    "She read a good book at bedtime.",
+    "Birds sing in the trees each morning.",
+    "We built a tall tower with blocks.",
+    "The quick brown fox jumps over the lazy dog.",
+    "Canada has ten provinces and three territories.",
+    "Practice makes your fingers faster and steadier.",
+    "A journey of a thousand miles begins with one step.",
+    "Typing well means accuracy first and speed second.",
+];
+
+fn typing_target(rng: &mut impl Rng, mode: &str, length: i64) -> String {
+    let groups = |pool: &[&str], n: usize, rng: &mut dyn FnMut() -> usize| -> String {
+        (0..n).map(|_| pool[rng() % pool.len()]).collect::<Vec<_>>().join(" ")
+    };
+    match mode {
+        "home-row" => {
+            let pool = ["asdf", "jkl;", "sad", "dad", "fall", "ask", "lad",
+                        "flask", "salad", "jak", "alas", "dada", "salsa"];
+            groups(&pool, (length as usize).clamp(2, 8), &mut || rng.gen_range(0..1000))
+        }
+        "top-row" => {
+            let pool = ["qwerty", "type", "write", "quiet", "power", "tower",
+                        "pretty", "your", "tree", "pet", "wet", "queue"];
+            groups(&pool, (length as usize).clamp(2, 8), &mut || rng.gen_range(0..1000))
+        }
+        "bottom-row" => {
+            let pool = ["zxcv", "bnm", "zoo", "box", "van", "can", "cab",
+                        "mix", "buzz", "cabin", "zebra", "banjo"];
+            groups(&pool, (length as usize).clamp(2, 8), &mut || rng.gen_range(0..1000))
+        }
+        "sentences" => TYPING_SENTENCES[rng.gen_range(0..TYPING_SENTENCES.len())].to_string(),
+        "words" => groups(TYPING_WORDS, (length as usize).clamp(3, 12),
+                           &mut || rng.gen_range(0..1000)),
+        _ => { // mixed: words, sometimes a sentence
+            if rng.gen_bool(0.4) {
+                TYPING_SENTENCES[rng.gen_range(0..TYPING_SENTENCES.len())].to_string()
+            } else {
+                groups(TYPING_WORDS, (length as usize).clamp(3, 12),
+                       &mut || rng.gen_range(0..1000))
+            }
+        }
+    }
+}
+
 /// Generate `count` fresh items for a skill. `words` is (word, level,
 /// kind, hint) rows from the words table.
 pub fn generate(
@@ -690,6 +777,25 @@ pub fn generate(
                 item(secret, skill, id, "entry-word",
                     format!("Type the word: {w}"), vec![], w.to_string(),
                     format!("The word is “{w}”. Look at each letter, then type it."))
+            }
+            ("typing", _) => {
+                // Hangman blanks in the player: target travels in
+                // figure JSON (it is shown to the student anyway);
+                // the signed answer is the same text, graded on
+                // accuracy/WPM from the player's keystroke report.
+                let target = typing_target(&mut rng,
+                    p["mode"].as_str().unwrap_or("home-row"),
+                    p["length"].as_i64().unwrap_or(4));
+                let mut it = item(secret, skill, id, "typing",
+                    "Type what you see. Fingers on the home row: A S D F and J K L ;".into(),
+                    vec![], target.clone(),
+                    "Accuracy first, speed follows.".into());
+                it.figure = serde_json::json!({
+                    "shape": "typing", "target": target,
+                    "advance": p["advance"].as_str().unwrap_or("correct-only"),
+                    "keyboard": p["keyboard"].as_str().unwrap_or("hint"),
+                }).to_string();
+                it
             }
             ("match", "rhyme") => match_item_k(secret, skill, id, "match", RHYMES, "Match each word with a word that rhymes.", &mut rng),
             ("match", "opposites") => match_item_k(secret, skill, id, "match", OPPOSITES, "Match each word with its opposite.", &mut rng),
@@ -1711,6 +1817,24 @@ pub fn templates() -> Vec<TemplateDef> {
         t("choice-social", "choice", "social", "Social studies (choice)",
           "Community, maps, timelines and sources question bank by level.",
           "social-studies", vec![level()]),
+        t("typing", "typing", "", "Keyboard typing (hangman blanks)",
+          "Type the word or sentence letter by letter: correct fills green, wrong flashes the blank red. Home row to sentences, WPM and accuracy scored. Physical keyboard recommended.",
+          "computer-studies", vec![
+            ParamField { key: "mode", label: "Level", kind: "enum",
+                default: serde_json::json!("home-row"), min: None, max: None,
+                options: &["home-row", "top-row", "bottom-row", "words", "sentences", "mixed"],
+                help: "Home-row letters, other rows, words, then sentences." },
+            int_field("length", "Words per item", 4, 2, 12,
+                "Word/letter groups per item (sentences ignore this)."),
+            ParamField { key: "advance", label: "Wrong key", kind: "enum",
+                default: serde_json::json!("correct-only"), min: None, max: None,
+                options: &["correct-only", "allow-errors"],
+                help: "Must type the correct letter to advance, or fill red and move on." },
+            ParamField { key: "keyboard", label: "On-screen keyboard", kind: "enum",
+                default: serde_json::json!("hint"), min: None, max: None,
+                options: &["hint", "off"],
+                help: "Show a hint keyboard with the next key lit (student can toggle)." },
+          ]),
         t("map-pin-canada", "map-pin", "", "Map pin: Canada",
           "Place a pin on the named province, capital, city or water; list fallback for keyboard.",
           "social-studies", vec![
@@ -1928,6 +2052,47 @@ mod tests {
                 assert!(!it["prompt"].as_str().unwrap_or("").is_empty(), "{}", def.id);
             }
         }
+    }
+
+    #[test]
+    fn typing_scoring_accuracy_wpm() {
+        // Perfect: 100%, WPM from correct chars/5 per minute.
+        let (acc, wpm, err) = typing_score("asdf jkl;",
+            &serde_json::json!({"text":"asdf jkl;","errors":0,"ms":30000}).to_string());
+        assert_eq!(acc, 100.0); assert_eq!(err, 0);
+        assert!((wpm - 3.6).abs() < 0.01, "{wpm}");
+        // Wrong keys count against accuracy even if text ends right
+        // (correct-only advance): 9 right, 9 wrong = 50%.
+        let (acc, _, err) = typing_score("asdf jkl;",
+            &serde_json::json!({"text":"asdf jkl;","errors":9,"ms":30000}).to_string());
+        assert_eq!(acc, 50.0); assert_eq!(err, 9);
+        // Plain-text response derives errors from mismatches.
+        let (acc, _, _) = typing_score("cat", "cut");
+        assert!(acc < 85.0);
+        // Generated typing items grade: perfect passes, mash fails.
+        let sk = Skill { slug: "ty".into(), name: "Ty".into(),
+            subject: "computer-studies".into(), strand: "Digital Literacy".into(),
+            grade: 2, expectation: "".into(), template: "typing".into(),
+            template_version: "1.0.0".into(),
+            params: serde_json::json!({"mode":"home-row","length":4,
+                "advance":"correct-only","keyboard":"hint"}), prereqs: vec![] };
+        for it in generate("secret", &sk, 5, &[]) {
+            assert_eq!(it.kind, "typing");
+            let fig: serde_json::Value = serde_json::from_str(&it.figure).unwrap();
+            let target = fig["target"].as_str().unwrap();
+            assert!(target.chars().all(|c| "asdfjkl; ".contains(c)
+                || "saldfjk".contains(c)), "{target}");
+            let perfect = serde_json::json!({"text":target,"errors":0,"ms":20000}).to_string();
+            let (ok, why, _) = grade("secret", &it.token, &perfect).unwrap();
+            assert!(ok && why.contains("100%") && why.contains("words per minute"), "{why}");
+            let mash = serde_json::json!({"text":target,"errors":99,"ms":20000}).to_string();
+            assert!(!grade("secret", &it.token, &mash).unwrap().0);
+        }
+        // Schema validation.
+        assert!(validate_params("typing",
+            &serde_json::json!({"mode":"sentences"})).is_ok());
+        assert!(validate_params("typing",
+            &serde_json::json!({"mode":"dvorak"})).is_err());
     }
 
     #[test]

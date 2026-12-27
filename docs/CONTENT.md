@@ -191,3 +191,6 @@ SVG logic-gate identification AND/OR/NOT/XOR/NAND/NOR) and
 6-10 prerequisite-chained from integer fluency. Octal gets
 exactly one chmod-flavoured conversion skill and no strand -
 Travis ignores it too.
+
+
+Typing template (`typing`): hangman blanks, green/red keystroke feedback, home-row → sentences, accuracy/WPM scoring, optional hint keyboard and synthesized typewriter sound (mutable, low volume). Physical keyboard recommended. For a full course we link out to Typing Jungle (https://www.edclub.com/library/typing-jungle) instead of copying it.

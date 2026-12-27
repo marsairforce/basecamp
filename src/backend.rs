@@ -310,6 +310,7 @@ const TABLES: &[TableSpec] = &[
             ("items", Int), ("accuracy", Real), ("avg_ms", Int), ("coins", Int),
             ("credit_minutes", Real), ("created_at", Int), ("day", Text),
             ("source", Text), ("recommendation_id", Int),
+            ("typing_wpm", Real), ("typing_accuracy", Real),
         ],
         order_by: "id",
         has_identity: true,
@@ -382,6 +383,7 @@ const TABLES: &[TableSpec] = &[
         columns: &[
             ("student_id", Int), ("skill", Text), ("best_accuracy", Real),
             ("best_avg_ms", Int), ("coins_paid", Int), ("speed_bonus_paid", Int),
+            ("best_wpm", Real),
         ],
         order_by: "student_id, skill",
         has_identity: false,
@@ -2059,7 +2061,8 @@ mod tests {
             include_str!("../migrations/sqlite/010_board_school_fields.sql"),
             include_str!("../migrations/sqlite/011_template_version.sql"),
             include_str!("../migrations/sqlite/012_subjects.sql"),
-            include_str!("../migrations/sqlite/013_curriculum.sql")));
+            include_str!("../migrations/sqlite/013_curriculum.sql"),
+            include_str!("../migrations/sqlite/014_typing_metrics.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2073,7 +2076,8 @@ mod tests {
             include_str!("../migrations/postgres/010_board_school_fields.sql"),
             include_str!("../migrations/postgres/011_template_version.sql"),
             include_str!("../migrations/postgres/012_subjects.sql"),
-            include_str!("../migrations/postgres/013_curriculum.sql")));
+            include_str!("../migrations/postgres/013_curriculum.sql"),
+            include_str!("../migrations/postgres/014_typing_metrics.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
