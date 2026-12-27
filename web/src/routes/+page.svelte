@@ -4,9 +4,32 @@
 	import { auth, refreshMe, hasRole } from '../lib/auth.svelte';
 	import AvatarPicker from '../lib/AvatarPicker.svelte';
 	import SegmentedRadio from '../lib/SegmentedRadio.svelte';
+	import PracticeChat from '../lib/PracticeChat.svelte';
+	import Forum from '../lib/Forum.svelte';
 	import { topoOrder, treeRows, allParentSlugs } from '../lib/skillTree';
 
 	let view = $state('home');
+	// Practice chat (dad chat): adult-initiated, ephemeral.
+	let chatRoom = $state<any>(null);
+	let incomingChats = $state<any[]>([]);
+	let pairA = $state(0); let pairB = $state(0);
+	async function pollChats() {
+		if (!auth.me?.user || chatRoom) return;
+		try { incomingChats = (await api('/api/chat/incoming')).rooms ?? []; } catch {}
+	}
+	async function startChat(studentId: number) {
+		try { chatRoom = await post('/api/chat/start', { student_id: studentId }); view = 'chat'; }
+		catch (e: any) { error = e.message; }
+	}
+	async function pairChat() {
+		try {
+			chatRoom = await post('/api/chat/pair',
+				{ classroom_id: classroom.id, student_a: pairA, student_b: pairB });
+			view = 'chat';
+		} catch (e: any) { error = e.message; }
+	}
+	function openChat(room: any) { chatRoom = room; view = 'chat'; }
+	function closeChat() { chatRoom = null; incomingChats = []; route(); }
 	let error = $state('');
 	let notice = $state('');
 
@@ -453,6 +476,7 @@
 
 	onMount(async () => {
 		captureInviteToken();
+		setInterval(pollChats, 3000);
 		await refreshMe();
 		await tryClaimInvite();
 		const claimNotice = notice;
@@ -1976,6 +2000,10 @@
 
 {#if error}<p class="error panel" id="page-error" role="alert">{error}</p>{/if}
 {#if notice}<p class="good panel">{notice}</p>{/if}
+{#each incomingChats.filter((r: any) => !chatRoom && r.state === 'ringing' && !r.i_initiated && !r.i_supervise) as r}
+	<p class="good panel">📞 {r.other?.avatar} {r.other?.name} wants a campfire chat!
+		<button class="primary" onclick={() => openChat(r)}>Answer</button></p>
+{/each}
 
 {#if pendingInvite}
 	<div class="panel invite-banner">
@@ -2590,6 +2618,12 @@
 		{/if}
 	</div>
 
+{:else if view === 'forum'}
+	<Forum onclose={closeChat} />
+
+{:else if view === 'chat' && chatRoom}
+	<PracticeChat room={chatRoom} onclose={closeChat} />
+
 {:else if view === 'student' && home}
 	<div class="row" style="justify-content:space-between">
 		<h1>🏕️ Today’s expedition</h1>
@@ -2597,6 +2631,7 @@
 			<span class="chip">🪙 {home.balance} capers</span>
 			<span class="chip">🔥 {home.streak}-day streak</span>
 			{@render daysLeft(home.calendar)}
+			<button onclick={() => (view = 'forum')}>🔥 Campfire boards</button>
 			<button class="primary" onclick={loadStore}>🛒 Reward store</button>
 		</div>
 	</div>
@@ -2802,6 +2837,8 @@
 	{/if}
 	<div class="row">
 		<button class="primary" onclick={() => (parentLevel = 'add-child')}>Add a child</button>
+		{#if selectedChild}<button onclick={() => startChat(selectedChild)}>🔥 Start a campfire chat</button>{/if}
+		<button onclick={() => (view = 'forum')}>🔥 Campfire boards</button>
 		<label>Child
 			<select bind:value={selectedChild} onchange={loadRewards}>
 				{#each parentData.children as c}<option value={c.id}>{c.avatar} {c.display_name}</option>{/each}
@@ -3004,6 +3041,25 @@
 						Add student</button>
 				{/if}
 			</div>
+			{#if classroom.students?.length >= 2 && classroom.status !== 'closed'}
+				<div class="row">
+					<span>🔥 Pair campfire chat:</span>
+					<select bind:value={pairA} aria-label="First student">
+						<option value={0}>Pick student…</option>
+						{#each classroom.students as s}<option value={s.id}>{s.avatar} {s.display_name}</option>{/each}
+					</select>
+					<select bind:value={pairB} aria-label="Second student">
+						<option value={0}>Pick student…</option>
+						{#each classroom.students as s}<option value={s.id}>{s.avatar} {s.display_name}</option>{/each}
+					</select>
+					<button disabled={!pairA || !pairB || pairA === pairB} onclick={pairChat}>Start paired chat</button>
+					<button onclick={async () => { try {
+						await post('/api/forum/boards', { classroom_id: classroom.id,
+							title: classroom.name + ' discussion', description: '' });
+						view = 'forum';
+					} catch (e: any) { error = e.message; } }}>🔥 Campfire board</button>
+				</div>
+			{/if}
 			{#if classroom.students?.length}
 				<table>
 					<thead><tr><th>Student</th><th>Parents</th><th></th></tr></thead>
@@ -3031,8 +3087,9 @@
 		     (Student | Parents), reached by the one Edit action. -->
 		<div class="row" style="justify-content:space-between;align-items:center">
 			<h1>{rosterStudent.avatar} {rosterStudent.display_name}</h1>
+			<span class="row"><button onclick={() => startChat(rosterStudentId)}>🔥 Start a campfire chat</button>
 			<button class="primary" onclick={() => goTeacher(`${studentHash(rosterStudentId)}/edit`)}>
-				Edit student</button>
+				Edit student</button></span>
 		</div>
 		<div class="panel">
 			<h2>Student details</h2>

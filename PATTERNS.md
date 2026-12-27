@@ -300,3 +300,24 @@ snapshotted on assignment rows as context.
 
 
 Typing template (`typing`): hangman blanks, green/red keystroke feedback, home-row → sentences, accuracy/WPM scoring, optional hint keyboard and synthesized typewriter sound (mutable, low volume). Physical keyboard recommended. For a full course we link out to Typing Jungle (https://www.edclub.com/library/typing-jungle) instead of copying it.
+
+## Campfire (practice chat + boards) — pheme junkpile absorbed
+
+Travis's junkpile "pheme" was 1:1 real-time chat + a solid
+vBulletin-style forum (not PHP). Both absorbed into Basecamp as
+**Campfire**: gather round.
+
+- **Campfire chat** ("dad chat"): adult-initiated 1:1 typing/
+  reading practice, walled garden. Parent only own children,
+  teacher own roster or pairs two students in own classroom,
+  students never initiate, no directory, no external contacts.
+  Incoming-call answer/decline, hang up either side. Split
+  panels (other top, me bottom), live character-at-a-time
+  streaming over WebSocket, Enter commits the line.
+  **Ephemeral**: rooms in memory only, nothing persisted — not
+  even metadata; duration/WPM summary shown at hangup, then gone.
+- **Campfire boards**: persisted class discussion forum, one
+  board per classroom, teacher-created/moderated (pin/lock/
+  delete, flags). Students own class only, parents own child's
+  class. Markdown-lite, HTML escaped. Migration 015, wizard
+  copies forum tables (chat has no tables to copy).
