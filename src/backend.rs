@@ -441,6 +441,17 @@ const TABLES: &[TableSpec] = &[
     // persisted item-signing secret, so in-flight signed item
     // tokens stay valid across the move.
     TableSpec {
+        name: "arena_runs",
+        columns: &[
+            ("id", Int), ("student_id", Int), ("subject", Text),
+            ("level", Real), ("band_low", Real), ("band_high", Real),
+            ("items", Int), ("correct", Int), ("started_at", Int),
+            ("finished_at", Int), ("detail_json", Text),
+        ],
+        order_by: "id",
+        has_identity: true,
+    },
+    TableSpec {
         name: "notifications",
         columns: &[
             ("id", Int), ("sub", Text), ("text", Text), ("created_at", Int),
@@ -464,7 +475,7 @@ const TABLES: &[TableSpec] = &[
 /// rows in known tables both count. `sessions` and `auth_flows`
 /// are the deliberate exclusions — ephemeral auth state.
 const BASECAMP_TABLES: &[&str] = &[
-    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "notifications", "settings",
+    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "arena_runs", "notifications", "settings",
             "forum_boards", "forum_threads", "forum_posts", "forum_flags", "sessions", "auth_flows", "_sqlx_migrations",
 ];
 
@@ -2031,12 +2042,12 @@ mod tests {
             "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites",
             "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed",
             "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions",
-            "ledger", "module_best", "plan_days", "notifications", "settings",
+            "ledger", "module_best", "plan_days", "arena_runs", "notifications", "settings",
             "forum_boards", "forum_threads", "forum_posts", "forum_flags",
         ] {
             assert!(names.contains(&expected), "spec missing {expected}");
         }
-        assert_eq!(names.len(), 38);
+        assert_eq!(names.len(), 39);
         // FK order: profiles before the link tables that reference
         // it; rewards before redemptions that point at them.
         let pos = |n: &str| names.iter().position(|t| *t == n).unwrap();
@@ -2106,7 +2117,8 @@ mod tests {
             include_str!("../migrations/sqlite/012_subjects.sql"),
             include_str!("../migrations/sqlite/013_curriculum.sql"),
             include_str!("../migrations/sqlite/014_typing_metrics.sql"),
-            include_str!("../migrations/sqlite/015_forum.sql")));
+            include_str!("../migrations/sqlite/015_forum.sql"),
+            include_str!("../migrations/sqlite/016_arena.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2122,7 +2134,8 @@ mod tests {
             include_str!("../migrations/postgres/012_subjects.sql"),
             include_str!("../migrations/postgres/013_curriculum.sql"),
             include_str!("../migrations/postgres/014_typing_metrics.sql"),
-            include_str!("../migrations/postgres/015_forum.sql")));
+            include_str!("../migrations/postgres/015_forum.sql"),
+            include_str!("../migrations/postgres/016_arena.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.

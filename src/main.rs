@@ -364,13 +364,48 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
         .map(|x| format!("{} {}", x["icon"].as_str().unwrap_or(""),
             x["name"].as_str().unwrap_or(slug)))
         .unwrap_or_else(|| slug.to_string());
+    // Trail Check levels set the frontier estimate per subject;
+    // without a check, frontier median / grade 4 start.
+    let arena_level_map = arena_levels(&st.pool, student_id).await;
+    let estimate_of = |subject: &str| -> f64 {
+        if let Some(l) = arena_level_map.get(subject) { return *l; }
+        let mut grades: Vec<i64> = frontier.iter()
+            .filter(|s| s.subject == subject).map(|s| s.grade).collect();
+        grades.sort_unstable();
+        grades.get(grades.len() / 2).map(|g| *g as f64).unwrap_or(4.0)
+    };
+    let recommended_slugs: Vec<String> = sqlx::query_scalar(
+        "SELECT skill FROM recommendations WHERE student_id = $1 AND done = 0",
+    ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
+    // Plan fills from the frontier: up to 3 sets per goal
+    // subject (round-robin so subjects balance), nearest the
+    // measured level first, never duplicating the Recommended
+    // shelf (assigned work stays its own distinct shelf).
     let mut plan: Vec<serde_json::Value> = Vec::new();
-    for (subject, _) in &plan_subjects {
-        if let Some(s) = frontier.iter().find(|s| &s.subject == subject) {
-            plan.push(serde_json::json!({
-                "skill": skill_json(s, true), "why": "next on your path",
-                "state": state_of(s),
-            }));
+    let mut planned: Vec<String> = Vec::new();
+    for round in 0..3 {
+        for (subject, _) in &plan_subjects {
+            let est = estimate_of(subject);
+            let mut cands: Vec<&&Skill> = frontier.iter()
+                .filter(|s| &s.subject == subject
+                    && !planned.contains(&s.slug)
+                    && !recommended_slugs.contains(&s.slug))
+                .collect();
+            cands.sort_by(|a, b| {
+                let da = ((a.grade as f64) - est).abs();
+                let db = ((b.grade as f64) - est).abs();
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.grade.cmp(&b.grade)).then(a.slug.cmp(&b.slug))
+            });
+            if let Some(s) = cands.first() {
+                planned.push(s.slug.clone());
+                plan.push(serde_json::json!({
+                    "skill": skill_json(s, true),
+                    "why": if round == 0 { "next on your path" }
+                           else { "keep the trail going" },
+                    "state": state_of(s),
+                }));
+            }
         }
     }
     let due: Vec<String> = sqlx::query_scalar(
@@ -427,6 +462,10 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
     ).bind(student_id).bind(auth::today()).fetch_all(&st.pool).await.unwrap_or_default();
     let credit_of = |subject: &str| credit.iter()
         .find(|(s, _)| s == subject).map(|(_, v)| *v).unwrap_or(0.0);
+    let best_rows: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT skill, CAST(best_accuracy AS DOUBLE PRECISION) \
+         FROM module_best WHERE student_id = $1",
+    ).bind(student_id).fetch_all(&st.pool).await.unwrap_or_default();
     let plan_done: i64 = sqlx::query_scalar(
         "SELECT completed FROM plan_days WHERE student_id = $1 AND day = $2",
     ).bind(student_id).bind(auth::today()).fetch_optional(&st.pool).await
@@ -435,10 +474,31 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
         "plan": plan,
         "recommended": recommended,
         "pick_anything": skills.iter().map(|s| {
-            let mut v = skill_json(s, true);
-            v["state"] = serde_json::json!(state_of(s));
-            v
+                let mut v = skill_json(s, true);
+                let state = state_of(s);
+                let unlocked = s.prereqs.iter().all(|p|
+                    mastery.get(p).map(|m| m == "solid").unwrap_or(false));
+                let est = estimate_of(&s.subject);
+                // Frontier-appropriate default: unlocked, near the
+                // measured level (Trail Check sets it), or already
+                // solid for review. Grade 9 ENG1W does not greet a
+                // young student by default; Show more reveals all.
+                let appropriate = state == "solid"
+                    || (unlocked && (s.grade as f64) <= est + 1.5
+                        && (s.grade as f64) >= est - 3.0);
+                v["state"] = serde_json::json!(state);
+                v["unlocked"] = serde_json::json!(unlocked);
+                v["appropriate"] = serde_json::json!(appropriate);
+                v["best_accuracy"] = serde_json::json!(
+                    best_rows.iter().find(|(slug, _)| slug == &s.slug).map(|(_, b)| *b));
+                v
         }).collect::<Vec<_>>(),
+        "arena_runs": arena_runs(&st.pool, student_id).await,
+        "subjects": subjects.iter()
+            .filter(|x| x["skill_count"].as_i64().unwrap_or(0) > 0)
+            .map(|x| serde_json::json!({
+                "slug": x["slug"], "name": x["name"], "icon": x["icon"] }))
+            .collect::<Vec<_>>(),
         "badges": badges.iter().filter_map(|slug|
             skills.iter().find(|s| &s.slug == slug)
                 .map(|s| serde_json::json!({"slug": slug, "name": s.name})))
@@ -796,6 +856,218 @@ async fn student_redeem(State(st): State<AppState>, Extension(user): Extension<C
     })))
 }
 
+// ---------- Trail Check (arena diagnostic) ----------
+//
+// Adaptive check, IXL-arena style, Basecamp name Trail Check:
+// random items from skills across grades, staircase up/down by
+// right/wrong, level estimate on the curriculum number line,
+// stored runs charted over time. No coins (assessment is not
+// farmable) and arena answers never write mastery — practice
+// does that. Run state travels in a signed token (same HMAC
+// shape as item tokens), bound to the student, so the client
+// cannot fabricate a level; only completed runs persist.
+
+fn arena_sign(secret: &str, payload: &serde_json::Value) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let body = URL_SAFE_NO_PAD.encode(payload.to_string());
+    let mac = Sha256::digest(format!("{secret}.arena.{body}").as_bytes());
+    format!("{body}.{}", URL_SAFE_NO_PAD.encode(mac))
+}
+
+fn arena_verify(secret: &str, token: &str) -> Option<serde_json::Value> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let (body, mac) = token.rsplit_once('.')?;
+    let expect = URL_SAFE_NO_PAD.encode(
+        Sha256::digest(format!("{secret}.arena.{body}").as_bytes()));
+    if expect != mac { return None; }
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).ok()?).ok()
+}
+
+async fn arena_runs(pool: &Pool, student_id: i64) -> Vec<serde_json::Value> {
+    let rows: Vec<(i64, String, f64, f64, f64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT id, subject, CAST(level AS DOUBLE PRECISION), \
+         CAST(band_low AS DOUBLE PRECISION), CAST(band_high AS DOUBLE PRECISION), \
+         items, correct, finished_at FROM arena_runs \
+         WHERE student_id = $1 ORDER BY finished_at ASC, id ASC",
+    ).bind(student_id).fetch_all(pool).await.unwrap_or_default();
+    rows.into_iter().map(|r| serde_json::json!({
+        "id": r.0, "subject": r.1, "level": r.2, "band_low": r.3,
+        "band_high": r.4, "items": r.5, "correct": r.6,
+        "finished_at": r.7,
+    })).collect()
+}
+
+/// Latest Trail Check level per subject — this is what sets the
+/// frontier estimate for plan / Pick anything after a check.
+async fn arena_levels(pool: &Pool, student_id: i64) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    for run in arena_runs(pool, student_id).await {
+        if let (Some(s), Some(l)) = (run["subject"].as_str(), run["level"].as_f64()) {
+            out.insert(s.to_string(), l);
+        }
+    }
+    out
+}
+
+fn arena_pick<'a>(skills: &'a [Skill], subject: &str, grade: i64,
+                  used: &[String], asked: usize) -> Option<&'a Skill> {
+    let mut cands: Vec<&Skill> = skills.iter()
+        .filter(|s| s.subject == subject && s.template != "typing"
+            && !used.contains(&s.slug))
+        .collect();
+    cands.sort_by_key(|s| ((s.grade - grade).abs(), s.slug.clone()));
+    if cands.is_empty() { return None; }
+    // Rotate among the nearest few so strands vary item to item.
+    let window = cands.len().min(5);
+    Some(cands[asked % window])
+}
+
+async fn arena_next_item(st: &AppState, skills: &[Skill], subject: &str,
+                         state: &engine::ArenaState, used: &[String])
+    -> Option<(serde_json::Value, String)>
+{
+    let skill = arena_pick(skills, subject, state.item_grade(), used, state.asked)?;
+    let words = load_words(&st.pool).await;
+    let items = engine::generate(&st.secret, skill, 1, &words);
+    let item = items.into_iter().next()?;
+    Some((serde_json::to_value(&item).unwrap_or_default(), skill.slug.clone()))
+}
+
+#[derive(Deserialize)]
+struct ArenaStart { subject: String }
+
+async fn arena_start(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
+    Json(body): Json<ArenaStart>) -> ApiResult
+{
+    let student_id = user.profile_id
+        .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    if !skills.iter().any(|s| s.subject == body.subject) {
+        return Err(err(StatusCode::NOT_FOUND, "no skills in that subject yet"));
+    }
+    // Start near where we last measured, else the frontier
+    // median, else grade 4 (benchmark start, staircase travels).
+    let levels = arena_levels(&st.pool, student_id).await;
+    let mastery = mastery_map(&st.pool, student_id).await;
+    let frontier_grades: Vec<i64> = skills.iter()
+        .filter(|s| s.subject == body.subject
+            && mastery.get(&s.slug).map(|m| m.as_str()) != Some("solid")
+            && s.prereqs.iter().all(|p|
+                mastery.get(p).map(|m| m == "solid").unwrap_or(false)))
+        .map(|s| s.grade).collect();
+    let start = levels.get(&body.subject).copied()
+        .or_else(|| frontier_grades.get(frontier_grades.len() / 2).map(|g| *g as f64))
+        .unwrap_or(4.0);
+    let state = engine::ArenaState::new(start);
+    let (item, slug) = arena_next_item(&st, &skills, &body.subject, &state, &[]).await
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no arena items in that subject"))?;
+    let token = arena_sign(&st.secret, &serde_json::json!({
+        "student_id": student_id, "subject": body.subject,
+        "state": state, "started_at": auth::now(),
+        "used": [slug], "detail": [],
+    }));
+    Ok(Json(serde_json::json!({
+        "run_token": token, "subject": body.subject, "item": item,
+        "asked": 0, "total": engine::ARENA_ITEMS,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ArenaAnswer {
+    run_token: String,
+    item_token: String,
+    response: String,
+}
+
+async fn arena_answer(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
+    Json(body): Json<ArenaAnswer>) -> ApiResult
+{
+    let student_id = user.profile_id
+        .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
+    let payload = arena_verify(&st.secret, &body.run_token)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid Trail Check run"))?;
+    if payload["student_id"].as_i64() != Some(student_id) {
+        return Err(err(StatusCode::FORBIDDEN, "that Trail Check is not yours"));
+    }
+    let subject = payload["subject"].as_str().unwrap_or("").to_string();
+    let mut state: engine::ArenaState = serde_json::from_value(payload["state"].clone())
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid Trail Check state"))?;
+    if state.done() {
+        return Err(err(StatusCode::CONFLICT, "Trail Check already finished"));
+    }
+    let (correct, explanation, _) = engine::grade(&st.secret, &body.item_token, &body.response)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid item token"))?;
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    let used: Vec<String> = serde_json::from_value(payload["used"].clone()).unwrap_or_default();
+    let mut detail: Vec<serde_json::Value> =
+        serde_json::from_value(payload["detail"].clone()).unwrap_or_default();
+    detail.push(serde_json::json!({
+        "skill": used.last().cloned().unwrap_or_default(),
+        "grade": state.item_grade(), "correct": correct,
+    }));
+    state.record(correct);
+    if !state.done() {
+        let (item, slug) = arena_next_item(&st, &skills, &subject, &state, &used).await
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "ran out of arena items"))?;
+        let mut used = used;
+        used.push(slug);
+        let token = arena_sign(&st.secret, &serde_json::json!({
+            "student_id": student_id, "subject": subject, "state": state,
+            "started_at": payload["started_at"], "used": used, "detail": detail,
+        }));
+        return Ok(Json(serde_json::json!({
+            "correct": correct, "explanation": explanation, "done": false,
+            "run_token": token, "item": item,
+            "asked": state.asked, "total": engine::ARENA_ITEMS,
+        })));
+    }
+    // Finished: store the run (only now), suggest frontier
+    // skills near the measured level. No coins, no mastery.
+    let (level, band_low, band_high) = state.estimate();
+    let started_at = payload["started_at"].as_i64().unwrap_or_else(auth::now);
+    sqlx::query(
+        "INSERT INTO arena_runs (student_id, subject, level, band_low, band_high, \
+         items, correct, started_at, finished_at, detail_json) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    ).bind(student_id).bind(&subject).bind(level).bind(band_low).bind(band_high)
+    .bind(state.asked as i64).bind(state.correct as i64)
+    .bind(started_at).bind(auth::now())
+    .bind(serde_json::Value::Array(detail).to_string())
+    .execute(&st.pool).await.map_err(db_err)?;
+    let mastery = mastery_map(&st.pool, student_id).await;
+    let mut frontier: Vec<&Skill> = skills.iter()
+        .filter(|s| s.subject == subject
+            && mastery.get(&s.slug).map(|m| m.as_str()) != Some("solid")
+            && (s.grade as f64) >= level - 0.5 && (s.grade as f64) <= level + 1.5
+            && s.prereqs.iter().all(|p|
+                mastery.get(p).map(|m| m == "solid").unwrap_or(false)))
+        .collect();
+    frontier.sort_by_key(|s| s.grade);
+    Ok(Json(serde_json::json!({
+        "correct": correct, "explanation": explanation, "done": true,
+        "asked": state.asked, "total": engine::ARENA_ITEMS,
+        "result": {
+            "subject": subject, "level": level,
+            "band_low": band_low, "band_high": band_high,
+            "items": state.asked, "correct_count": state.correct,
+            "coins_earned": 0,
+            "frontier": frontier.iter().take(5)
+                .map(|s| skill_json(s, true)).collect::<Vec<_>>(),
+        },
+        "runs": arena_runs(&st.pool, student_id).await,
+    })))
+}
+
+async fn arena_history(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
+    let student_id = user.profile_id
+        .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
+    Ok(Json(serde_json::json!({
+        "runs": arena_runs(&st.pool, student_id).await,
+    })))
+}
+
 // ---------- parent / teacher shared ----------
 
 async fn linked_students(st: &AppState, user: &CurrentUser, table: &str, col: &str)
@@ -1026,6 +1298,7 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         "sets_completed": sets,
         "credit_minutes_total": minutes,
         "solid_count": mastery.values().filter(|m| *m == "solid").count(),
+        "arena_runs": arena_runs(&st.pool, student_id).await,
         "best_wpm": best_wpms.iter().map(|(skill, wpm)|
             (skill.clone(), serde_json::json!(wpm)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
@@ -2554,6 +2827,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/set/complete", post(set_complete))
         .route("/api/student/store", get(student_store))
         .route("/api/student/redeem", post(student_redeem))
+        .route("/api/student/arena", get(arena_history))
+        .route("/api/student/arena/start", post(arena_start))
+        .route("/api/student/arena/answer", post(arena_answer))
         .route("/api/parent/children", get(parent_children))
         .route("/api/parent/goals", post(parent_goals))
         .route("/api/parent/recommend", post(parent_recommend))
