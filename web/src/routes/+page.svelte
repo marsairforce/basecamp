@@ -2149,6 +2149,52 @@
 	{/if}
 {/snippet}
 
+
+{#snippet hikeLog(hist: any)}
+	<!-- Completed hikes: log, gentle streak (one rest day
+	     forgiven), best streak, 14-day trail-minutes chart,
+	     streak milestones. Same view student + parent/teacher. -->
+	{#if hist?.total_hikes}
+		<p>
+			<span class="chip solid">🥾 {hist.streak}-day hike streak</span>
+			<span class="chip">best {hist.best_streak}</span>
+			<span class="chip">{hist.total_hikes} hikes · {Math.round(hist.total_trail_minutes)} trail minutes</span>
+			<span class="chip">🎯 {hist.goals_reached} goals reached</span>
+			{#each hist.milestones ?? [] as m}
+				<span class="chip solid">🏅 {m.label} +{m.capers} 🪙</span>
+			{/each}
+		</p>
+		<svg viewBox="0 0 560 110" style="width:100%;max-width:560px" role="img"
+			aria-label="Trail minutes per day, last 14 days">
+			{#each hist.daily ?? [] as d, i}
+				{@const max = Math.max(30, ...(hist.daily ?? []).map((x: any) => x.minutes))}
+				<rect x={10 + i * 39} y={95 - (d.minutes / max) * 80} width="28"
+					height={Math.max(2, (d.minutes / max) * 80)} rx="4"
+					fill="#f2a541" opacity={d.minutes ? 1 : 0.25} />
+				{#if d.minutes}<text x={24 + i * 39} y={90 - (d.minutes / max) * 80}
+					fill="currentColor" font-size="10" text-anchor="middle">{Math.round(d.minutes)}</text>{/if}
+			{/each}
+			<text x="10" y="108" fill="currentColor" opacity="0.6" font-size="10">trail minutes · last 14 days</text>
+		</svg>
+		<div class="table-scroll"><table>
+			<thead><tr><th>Date</th><th>Trail minutes</th><th>Questions</th>
+				<th>Skills touched</th><th>Jars completed</th><th>Goal</th></tr></thead>
+			<tbody>
+				{#each hist.hikes as h}
+					<tr>
+						<td>{new Date(h.date * 1000).toLocaleDateString()}</td>
+						<td>{Math.round(h.weighted_minutes)} / {h.goal_minutes}</td>
+						<td>{h.correct}/{h.answered} correct</td>
+						<td>{h.touched.map((t: any) => t.name).join(', ') || '—'}</td>
+						<td>{h.completed_jars.map((t: any) => '🫙 ' + t.name).join(', ') || '—'}</td>
+						<td>{h.goal_reached ? '🎯 reached' : '🏕️ ended early'}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table></div>
+	{/if}
+{/snippet}
+
 {#snippet reportCard(c: any)}
 	<!-- Bank-ledger report card: one chronological table of
 	     assigned (pending or attempted) and self/plan sets.
@@ -2190,6 +2236,13 @@
 				before they are attempted; self-picked sets land here too.</p>
 		{/if}
 	</div>
+	{#if c.analytics.hikes?.total_hikes}
+	<div class="panel">
+		<h2>🥾 Hike log</h2>
+		<p class="muted">Completed backpack hikes. Streak forgives one rest day.</p>
+		{@render hikeLog(c.analytics.hikes)}
+	</div>
+	{/if}
 	{#if c.analytics.arena_runs?.length}
 	<div class="panel">
 		<h2>🧭 Trail Check growth</h2>
@@ -2972,7 +3025,15 @@
 	<div class="panel" style="text-align:center">
 		<h1>{backpackResult.goal_reached ? '🥾 Trail goal reached!' : '🏕️ Back at basecamp'}</h1>
 		<p>{Math.round(backpackResult.weighted_minutes)} of {backpackResult.goal_minutes}
-			trail minutes · {backpackResult.answered} questions answered.</p>
+			trail minutes · {backpackResult.answered} questions answered
+			{#if backpackResult.correct != null}· {backpackResult.correct} correct{/if}.</p>
+		{#each backpackResult.milestones ?? [] as m}
+			<p class="coins">🎉🏅 {m.label}! Badge earned + {m.capers} capers 🪙</p>
+		{/each}
+		{#if backpackResult.history}
+			<p><span class="chip solid">🥾 {backpackResult.history.streak}-day hike streak</span>
+			<span class="chip">best {backpackResult.history.best_streak}</span></p>
+		{/if}
 		{#if backpackResult.completed_jar}
 			<p class="coins">🫙 Jar complete: {backpackResult.completed_jar.name}
 				{#if backpackResult.completed_jar.coins_earned}+{backpackResult.completed_jar.coins_earned} capers 🪙{/if}</p>
@@ -3094,6 +3155,10 @@
 		</div>
 		<p class="muted small">Trail minutes are weighted work, not clock time —
 			answering moves you along, idling doesn't.</p>
+		{#if home.backpack.history?.total_hikes}
+			<h3>🥾 Your hike log</h3>
+			{@render hikeLog(home.backpack.history)}
+		{/if}
 	</div>
 	{/if}
 	<div class="panel">

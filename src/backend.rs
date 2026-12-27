@@ -468,9 +468,20 @@ const TABLES: &[TableSpec] = &[
             ("id", Int), ("student_id", Int), ("goal_minutes", Int),
             ("weighted_minutes", Real), ("answered", Int), ("pack_json", Text),
             ("status", Text), ("started_at", Int), ("ended_at", Int),
+            ("correct", Int), ("touched_json", Text),
+            ("completed_json", Text), ("goal_reached", Int),
         ],
         order_by: "id",
         has_identity: true,
+    },
+    TableSpec {
+        name: "hike_streak_milestones",
+        columns: &[
+            ("student_id", Int), ("run_start_day", Int),
+            ("milestone", Int), ("capers", Int), ("awarded_at", Int),
+        ],
+        order_by: "student_id, run_start_day, milestone",
+        has_identity: false,
     },
     TableSpec {
         name: "notifications",
@@ -496,7 +507,7 @@ const TABLES: &[TableSpec] = &[
 /// rows in known tables both count. `sessions` and `auth_flows`
 /// are the deliberate exclusions — ephemeral auth state.
 const BASECAMP_TABLES: &[&str] = &[
-    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "arena_runs", "set_jars", "backpack_sessions", "notifications", "settings",
+    "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites", "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed", "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions", "ledger", "module_best", "plan_days", "arena_runs", "set_jars", "backpack_sessions", "hike_streak_milestones", "notifications", "settings",
             "forum_boards", "forum_threads", "forum_posts", "forum_flags", "sessions", "auth_flows", "_sqlx_migrations",
 ];
 
@@ -2063,12 +2074,12 @@ mod tests {
             "app_users", "profiles", "parent_links", "teacher_links", "school_boards", "schools", "teacher_schools", "board_admin_boards", "school_admin_schools", "closures", "school_years", "classrooms", "classroom_students", "invites",
             "skills", "subjects", "strands", "curriculum_entries", "skill_curriculum", "words", "attempts", "mastery", "sets_completed",
             "badges", "goals", "goal_subjects", "recommendations", "rewards", "redemptions",
-            "ledger", "module_best", "plan_days", "arena_runs", "set_jars", "backpack_sessions", "notifications", "settings",
+            "ledger", "module_best", "plan_days", "arena_runs", "set_jars", "backpack_sessions", "hike_streak_milestones", "notifications", "settings",
             "forum_boards", "forum_threads", "forum_posts", "forum_flags",
         ] {
             assert!(names.contains(&expected), "spec missing {expected}");
         }
-        assert_eq!(names.len(), 41);
+        assert_eq!(names.len(), 42);
         // FK order: profiles before the link tables that reference
         // it; rewards before redemptions that point at them.
         let pos = |n: &str| names.iter().position(|t| *t == n).unwrap();
@@ -2140,7 +2151,9 @@ mod tests {
             include_str!("../migrations/sqlite/014_typing_metrics.sql"),
             include_str!("../migrations/sqlite/015_forum.sql"),
             include_str!("../migrations/sqlite/016_arena.sql"),
-            include_str!("../migrations/sqlite/017_backpack.sql")));
+            include_str!("../migrations/sqlite/017_backpack.sql"),
+            include_str!("../migrations/sqlite/018_hike_history.sql"),
+            include_str!("../migrations/sqlite/019_hike_milestones.sql")));
         let postgres = migration_shape(concat!(
             include_str!("../migrations/postgres/001_init.sql"),
             include_str!("../migrations/postgres/002_classrooms_invites.sql"),
@@ -2158,7 +2171,9 @@ mod tests {
             include_str!("../migrations/postgres/014_typing_metrics.sql"),
             include_str!("../migrations/postgres/015_forum.sql"),
             include_str!("../migrations/postgres/016_arena.sql"),
-            include_str!("../migrations/postgres/017_backpack.sql")));
+            include_str!("../migrations/postgres/017_backpack.sql"),
+            include_str!("../migrations/postgres/018_hike_history.sql"),
+            include_str!("../migrations/postgres/019_hike_milestones.sql")));
         assert_eq!(sqlite, postgres, "dialect migrations must stay in lockstep");
         // Every copied table's spec columns are exactly the
         // migration columns, in order.
