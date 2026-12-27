@@ -46,6 +46,16 @@ input, select, textarea {
 	border: 1px solid var(--border); border-radius: 8px;
 	padding: 0.55rem 0.7rem; font: inherit; min-height: 44px;
 }
+/* Native checkboxes/radios must not inherit text-input sizing —
+   that inflated them into giant blue boxes (backpack pack list). */
+input[type='checkbox'], input[type='radio'] {
+	width: 1.15rem; height: 1.15rem; min-height: 0; padding: 0;
+	accent-color: var(--accent); vertical-align: -0.2em; cursor: pointer;
+	flex: none;
+}
+label:has(> input[type='checkbox']) {
+	display: flex; align-items: center; gap: 0.45rem; cursor: pointer;
+}
 input:focus, select:focus, textarea:focus, button:focus-visible {
 	outline: 2px solid var(--accent); outline-offset: 1px;
 }
