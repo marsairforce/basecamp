@@ -254,3 +254,20 @@ snapshotted on assignment rows as context.
   character set, website domain-or-http(s) with https://
   prepended to bare domains (rendered as a link, so no
   javascript: URLs ever store).
+
+## Levels everywhere, no list+inline-form (2026-12-26)
+
+- Every management surface is list table → read-only detail
+  (tombstone fields first, related records below, one Edit
+  action) → edit screen; New is its own screen; save/cancel
+  return to detail/list; breadcrumbs carry the path and the
+  hash carries the level (#board-admin/schools/3/edit,
+  #teacher/classroom/3/edit) so back button and deep links
+  work. Applies to boards, schools, closures, school years,
+  profiles, classrooms, content skills/words, reward store,
+  add-a-child, hire-teacher and admin-scope assignment.
+- Deliberately left inline (actions/settings, not record
+  CRUD): parent daily goals + recommend + reset PIN on the
+  child dashboard, assign-a-set on student detail, database
+  backend wizard, invite tables (creation lives in the
+  add-person levels), student play flows untouched.

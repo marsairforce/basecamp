@@ -1114,14 +1114,16 @@ async fn parent_reward_create(State(st): State<AppState>, Extension(user): Exten
     Json(body): Json<RewardReq>) -> ApiResult
 {
     check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
-    sqlx::query(
+    // Return the id so the UI can land on the new reward's
+    // detail level (list -> detail -> edit pattern).
+    let id: i64 = sqlx::query_scalar(
         "INSERT INTO rewards (parent_sub, student_id, name, price, stock, cooldown_days, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     ).bind(&user.sub).bind(body.student_id).bind(&body.name)
     .bind(body.price.max(1)).bind(body.stock.unwrap_or(-1))
     .bind(body.cooldown_days.unwrap_or(0)).bind(auth::now())
-    .execute(&st.pool).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    .fetch_one(&st.pool).await.map_err(db_err)?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
 
 async fn parent_reward_update(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
