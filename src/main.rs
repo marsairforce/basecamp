@@ -1714,6 +1714,7 @@ async fn ensure_subjects(pool: &Pool) {
         ("health-pe", "Health and Physical Education", "🏃", "Movement, healthy living, social-emotional learning.", 5),
         ("arts", "The Arts", "🎨", "Dance, drama, media arts, music, visual arts.", 6),
         ("music", "Music", "🎵", "Own subject here (Ontario files music under The Arts) — note names, rhythm, listening.", 7),
+        ("computer-studies", "Computer Studies", "💻", "Binary and hex, boolean logic, gates, coding thinking.", 8),
     ];
     const STRANDS: &[(&str, &str)] = &[
         ("mathematics", "A. Social-Emotional Learning"),
@@ -1745,6 +1746,10 @@ async fn ensure_subjects(pool: &Pool) {
         ("music", "Elements of Music"),
         ("music", "Reading Notation"),
         ("music", "Rhythm"),
+        ("computer-studies", "Number Systems"),
+        ("computer-studies", "Boolean Logic"),
+        ("computer-studies", "Logic Gates"),
+        ("computer-studies", "Digital Literacy"),
     ];
     for (slug, name, icon, desc, sort) in SUBJECTS {
         let _ = sqlx::query(
@@ -1803,24 +1808,87 @@ async fn ensure_curriculum(pool: &Pool) {
          "• Creating, performing and responding with the elements of music\n• Notation, terminology and listening analysis\n• Code detail unverified — check the official document",
          "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-arts", 0),
     ];
-    for (subject, gmin, gmax, strand, code, title, bullets, url, verified) in ENTRIES {
+    // All 13 provinces/territories: core subjects x elementary/
+    // secondary bands, distilled own-words bullets, official
+    // source landing page per jurisdiction (verified 2026-12-26
+    // via official ministry sites; strand detail unverified).
+    // (jurisdiction, official url, jurisdiction note)
+    const JURISDICTIONS: &[(&str, &str, &str)] = &[
+        ("Alberta", "https://www.alberta.ca/curriculum-and-programs-of-study",
+         "Programs of Study; redesigned K-6 curricula rolling out, grades 7-12 earlier programs"),
+        ("British Columbia", "https://curriculum.gov.bc.ca/curriculum/all/courses",
+         "Know-Do-Understand: big ideas, curricular competencies, content"),
+        ("Manitoba", "https://www.edu.gov.mb.ca/k12/cur/csai.html",
+         "Early/middle/senior years frameworks of outcomes"),
+        ("New Brunswick", "https://www.gnb.ca/en/topic/education-training/k-12/anglophone/education-plan.html",
+         "Separate Anglophone and Francophone sectors; Atlantic framework roots"),
+        ("Newfoundland and Labrador", "https://www.gov.nl.ca/education/files/k12_curriculum_guides_english_eng2202_2014_curr_guide_eng_2202.pdf",
+         "Outcomes-based guides on the Atlantic Canada framework"),
+        ("Nova Scotia", "https://curriculum.novascotia.ca/english-programs/course/english-language-arts-grade-3",
+         "Atlantic framework roots; renewed outcomes by course"),
+        ("Prince Edward Island", "https://www.princeedwardisland.ca/en/information/education-and-early-years/grades-10-to-12-curriculum",
+         "Atlantic framework roots; curriculum by grade/course pages"),
+        ("Quebec", "https://www.quebec.ca/en/education/preschool-elementary-and-secondary-schools/programs-training-evaluation/ministerial-examinations-evaluation-learning/evaluation-frameworks/elementary-secondary-school",
+         "Quebec Education Program: elementary cycles + Secondary I-V, then CEGEP; French-language sector is the norm — Basecamp is English-only, entries describe it in English"),
+        ("Saskatchewan", "https://curriculum.gov.sk.ca",
+         "Outcomes and indicators by grade; high school courses numbered 10/20/30"),
+        ("Northwest Territories", "https://www.ece.gov.nt.ca/en/curriculumrenewal",
+         "Adapting British Columbia curriculum for NWT, phased in by grade division; Northern Studies and Indigenous languages remain local"),
+        ("Nunavut", "https://www.gov.nu.ca/sites/default/files/publications/2025-08/07-AE_Arts_Curriculum_2025.pdf",
+         "Made-in-Nunavut curriculum grounded in Inuit Qaujimajatuqangit rolling out grade by grade; later grades still Alberta-based until they switch"),
+        ("Yukon", "https://yukon.ca/sites/default/files/2025-09/edu-outcome-strategy-mapping-2025-1.pdf",
+         "British Columbia curriculum adapted with Yukon First Nations content; Dogwood diploma"),
+    ];
+    // (subject slug, display, elementary strand, secondary strand, focus)
+    const CORE: &[(&str, &str, &str, &str, &str)] = &[
+        ("mathematics", "Mathematics", "Number and operations", "Algebra and functions",
+         "number sense, operations, patterns, shape, data and problem solving"),
+        ("language", "Language / English Language Arts", "Foundations of language", "Comprehension and composition",
+         "reading, writing, speaking, listening and vocabulary"),
+        ("science", "Science", "Life, matter, earth and energy", "Scientific investigation",
+         "inquiry, living things, matter and energy, earth and space"),
+        ("social-studies", "Social Studies", "Heritage, identity, people and environments", "History, geography and civics",
+         "community, maps, timelines, sources, citizenship and Canada"),
+        ("arts", "Arts / Music", "Elements of the arts", "Creating, performing, responding",
+         "music, visual arts, drama and dance elements and creation"),
+        ("health-pe", "Health and Physical Education", "Healthy living and movement", "Active living and well-being",
+         "movement skills, healthy choices, safety and well-being"),
+    ];
+    let mut all: Vec<(String,String,i64,i64,String,String,String,String,String,i64)> = ENTRIES.iter()
+        .map(|(subject,gmin,gmax,strand,code,title,bullets,url,verified)|
+            ("Ontario".into(), subject.to_string(), *gmin, *gmax, strand.to_string(),
+             code.to_string(), title.to_string(), bullets.to_string(), url.to_string(), *verified))
+        .collect();
+    for (jurisdiction, url, note) in JURISDICTIONS {
+        for (subject, display, elem_strand, sec_strand, focus) in CORE {
+            for (gmin, gmax, band, strand) in
+                [(1, 8, "elementary", *elem_strand), (9, 12, "secondary", *sec_strand)] {
+                all.push((jurisdiction.to_string(), subject.to_string(), gmin, gmax,
+                    strand.to_string(), String::new(),
+                    format!("{display} ({jurisdiction}, {band} grades {gmin}-{gmax})"),
+                    format!("\u{2022} Focus: {focus}\n\u{2022} {note}\n\u{2022} Distilled summary only — strand/code detail unverified, check the official source"),
+                    url.to_string(), 0));
+            }
+        }
+    }
+    for (jurisdiction, subject, gmin, gmax, strand, code, title, bullets, url, verified) in &all {
         let exists: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM curriculum_entries \
-             WHERE jurisdiction = 'Ontario' AND subject = $1 AND title = $2",
-        ).bind(subject).bind(title).fetch_one(pool).await.unwrap_or(0);
+             WHERE jurisdiction = $1 AND subject = $2 AND title = $3",
+        ).bind(jurisdiction).bind(subject).bind(title).fetch_one(pool).await.unwrap_or(0);
         if exists == 0 {
             let _ = sqlx::query(
                 "INSERT INTO curriculum_entries (jurisdiction, subject, grade_min, \
                  grade_max, strand, code, title, bullets, source_url, source_verified) \
-                 VALUES ('Ontario', $1, $2, $3, $4, $5, $6, $7, $8, $9)",
-            ).bind(subject).bind(gmin).bind(gmax).bind(strand).bind(code)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            ).bind(jurisdiction).bind(subject).bind(gmin).bind(gmax).bind(strand).bind(code)
             .bind(title).bind(bullets).bind(url).bind(verified)
             .execute(pool).await;
         }
     }
     // Link seeded skills to entries by subject+strand family.
     let entries: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, subject, strand FROM curriculum_entries")
+        "SELECT id, subject, strand FROM curriculum_entries WHERE jurisdiction = 'Ontario'")
         .fetch_all(pool).await.unwrap_or_default();
     let skills = load_skills(pool).await.unwrap_or_default();
     for skill in &skills {

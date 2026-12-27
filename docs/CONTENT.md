@@ -88,8 +88,17 @@ where known, **distilled bullet points in our own words**
 (never copied curriculum text), and official source links at
 the bottom. Education is provincial in Canada, so jurisdiction
 is a field and the tab opens with a **province/territory
-picker** (remembered per device; Ontario seeded, other
-provinces show an honest "no reference entries yet").
+picker** (remembered per device, counts per jurisdiction;
+all 13 provinces/territories seeded: core subjects x
+elementary/secondary bands, official ministry source per
+jurisdiction, strand/code detail flagged unverified).
+Quebec entries describe the Quebec Education Program
+(elementary cycles, Secondary I-V, CEGEP after) in English;
+Basecamp stays English-only. Atlantic provinces share
+framework roots; Yukon and Northwest Territories adapt
+British Columbia's curriculum; Nunavut's made-in-Nunavut
+curriculum is rolling out grade by grade, later grades
+still Alberta-based until they switch.
 
 Entries whose code/source we have not checked against the
 official document are flagged **unverified** — the flag is the
@@ -103,3 +112,54 @@ Teacher and parent read + preview (assigning blind is how
 wrong-level sets happen); `content_admin` and `site_admin`
 write; student/PIN sessions reach none of it. Enforced in the
 auth middleware by method + path, not just hidden buttons.
+
+## Social studies and maps
+
+Social studies teaches through community roles, map
+directions/legends, timeline ordering, Canadian
+symbols/geography vocabulary, and source/evidence choice
+questions (grades 1-9 starter skills). Discussion,
+observation and fieldwork expectations are not quiz-shaped;
+the app practises the parts that are, and teachers observe
+the rest.
+
+Map template kinds (v1.0.0, simplified own-shape Canada SVG,
+no external tiles): `map-pin` (place a pin on a province,
+capital, city or water; distance-tolerance scoring, list
+fallback for keyboard), `map-label` (drag or tap-label-then-
+region for provinces/capitals, scored per label), and
+`map-colour` (tap landform regions - Prairies, Canadian
+Shield, Cordillera, Great Lakes-St. Lawrence Lowlands,
+Appalachians, Arctic Lowlands, Innuitian Mountains - to
+fill them with colour; big targets, satisfying fills, not
+the worksheet of dread). Future templates: timeline drag,
+source-analysis with documents.
+
+Geometry is a template family, not text shoehorned into
+choice: `geometry-shape` (drawn SVG shape; name / sides /
+properties+transformations), `geometry-measure` (drawn
+labelled rectangle; perimeter/area free entry),
+`geometry-angle` (drawn angle estimation), and `grid-pin`
+(coordinate pin reusing map-pin distance mechanics on a
+10x10 grid). All versioned registry entries, previewable
+with figures. Future geometry templates: drag-a-vertex,
+protractor, construct-a-shape.
+
+Graph/algebra/trig families: `graph-point` (read coordinates
+on SVG axes; plotting reuses `grid-pin`), `graph-line`
+(y = mx + b equation/slope/intercept from a drawn line),
+`algebra-choice`/`algebra-entry` (evaluate, one/two-step
+equations, polynomial evaluate/factor, intro vectors and
+matrices grades 11-12 honest starter), and `trig-choice`
+(unit circle SVG, special sin/cos/tan values, sine graph
+amplitude/period, right-triangle ratios; `unit` parameter
+degrees or radians, plus degrees<->radians conversion mode).
+Seeded grades 7-12.
+
+Computing: new Computer Studies subject; `computing-choice`
+(binary/hex conversion, boolean AND/OR/NOT/XOR truth tables,
+SVG logic-gate identification AND/OR/NOT/XOR/NAND/NOR) and
+`computing-entry` (type the binary/hex conversion), grades
+6-10 prerequisite-chained from integer fluency. Octal gets
+exactly one chmod-flavoured conversion skill and no strand -
+Travis ignores it too.

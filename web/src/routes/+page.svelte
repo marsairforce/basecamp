@@ -33,6 +33,41 @@
 	let lineValue = $state(50);
 	let matchSel = $state<string | null>(null);
 	let matchPairs = $state<Record<string, string>>({});
+	let pinPos = $state<{ x: number; y: number } | null>(null);
+	// Simplified Canada regions (own shapes, no external tiles).
+	const MAP_REGIONS: [string, string][] = [
+		['Yukon', '30,110 160,100 150,300 45,330'],
+		['Northwest Territories', '160,100 440,80 440,320 300,350 150,300'],
+		['Nunavut', '440,80 780,60 820,250 640,330 440,320'],
+		['British Columbia', '45,330 150,300 165,400 130,540 55,540'],
+		['Alberta', '150,300 300,350 300,520 165,520 165,400'],
+		['Saskatchewan', '300,350 345,350 345,525 300,520'],
+		['Manitoba', '345,350 440,320 455,525 345,525'],
+		['Ontario', '440,320 640,330 660,470 600,580 500,585 455,525'],
+		['Quebec', '640,330 820,250 850,420 760,540 660,470'],
+		['New Brunswick', '760,540 850,470 845,540 790,560'],
+		['Nova Scotia', '845,540 905,560 880,605 830,575'],
+		['Prince Edward Island', '820,512 855,505 858,525 822,528'],
+		['Newfoundland and Labrador', '850,420 960,360 972,480 900,500 850,470'],
+	];
+	const LANDFORM_REGIONS: [string, string][] = [
+		['Arctic Lowlands', '300,80 780,60 820,200 500,225 300,180'],
+		['Innuitian Mountains', '560,35 830,55 825,165 620,145'],
+		['Cordillera', '30,110 175,100 195,400 145,550 50,540 45,330'],
+		['Prairies', '195,400 350,355 350,525 195,520'],
+		['Canadian Shield', '350,355 640,300 765,420 665,500 500,520 455,525 350,525'],
+		['Great Lakes-St. Lawrence Lowlands', '500,520 665,500 685,560 540,592'],
+		['Appalachians', '665,500 850,420 905,565 760,562'],
+	];
+	const MAP_COLOURS = ['#e4572e', '#f2a541', '#7fb069', '#4d96ff', '#9b5de5', '#ef476f', '#06d6a0'];
+	function mapClick(e: MouseEvent) {
+		const r = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
+		pinPos = { x: Math.round(((e.clientX - r.left) / r.width) * 1000),
+			y: Math.round(((e.clientY - r.top) / r.height) * 700) };
+	}
+	function regionTap(region: string) {
+		if (matchSel) { matchPairs = { ...matchPairs, [matchSel]: region }; matchSel = null; }
+	}
 	let wordHidden = $state(false);
 	let exactCase = $state(false);
 	let setResult = $state<any>(null);
@@ -487,7 +522,7 @@
 			const data = await post(kiosk ? '/api/kiosk/start' : '/api/set/start', body);
 			playing = { ...data, kiosk, source, recommendationId };
 			idx = 0; results = []; feedback = null; tries = 0;
-			setResult = null; entry = ''; matchPairs = {}; matchSel = null;
+			setResult = null; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
 			wordHidden = false;
 			itemStart = Date.now();
 			if (data.items[0]?.kind === 'number-line') {
@@ -529,7 +564,7 @@
 	}
 
 	async function nextItem() {
-		feedback = null; tries = 0; entry = ''; matchPairs = {}; matchSel = null;
+		feedback = null; tries = 0; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
 		wordHidden = false;
 		if (idx + 1 < playing.items.length) {
 			idx += 1;
@@ -1906,6 +1941,127 @@
 {/snippet}
 
 
+{#snippet figureSvg(figure: string)}
+	{#if figure}
+		{@const f = JSON.parse(figure)}
+		<svg class="figure" viewBox="0 0 300 270" role="img" aria-label="Geometry figure">
+			{#if f.shape === 'gate'}
+				<line x1="20" y1="95" x2="90" y2="95" class="fig-line" />
+				{#if f.gate !== 'NOT'}<line x1="20" y1="175" x2="90" y2="175" class="fig-line" />{/if}
+				{#if f.gate === 'AND' || f.gate === 'NAND'}
+					<path d="M90,55 L165,55 A80,80 0 0 1 165,215 L90,215 Z" class="fig-shape" />
+				{:else if f.gate === 'NOT'}
+					<polygon points="90,65 210,135 90,205" class="fig-shape" />
+				{:else}
+					<path d="M90,55 Q140,135 90,215 Q190,215 235,135 Q190,55 90,55 Z" class="fig-shape" />
+					{#if f.gate === 'XOR'}<path d="M70,55 Q120,135 70,215" fill="none" class="fig-line" />{/if}
+				{/if}
+				{#if f.gate === 'NAND' || f.gate === 'NOR' || f.gate === 'NOT'}
+					<circle cx={f.gate === 'NOT' ? 222 : 248} cy="135" r="12" class="fig-shape" />
+				{/if}
+				<line x1={f.gate === 'NOT' ? 234 : 260} y1="135" x2="292" y2="135" class="fig-line" />
+			{:else if f.shape === 'axes-point' || f.shape === 'axes-line'}
+				{#each Array(11) as _, i}
+					<line x1={25 + i * 25} y1="10" x2={25 + i * 25} y2="260" class="grid-line" />
+					<line x1="25" y1={10 + i * 25} x2="275" y2={10 + i * 25} class="grid-line" />
+				{/each}
+				<line x1="150" y1="10" x2="150" y2="260" class="fig-line" />
+				<line x1="25" y1="135" x2="275" y2="135" class="fig-line" />
+				{#if f.shape === 'gate'}
+				<line x1="20" y1="95" x2="90" y2="95" class="fig-line" />
+				{#if f.gate !== 'NOT'}<line x1="20" y1="175" x2="90" y2="175" class="fig-line" />{/if}
+				{#if f.gate === 'AND' || f.gate === 'NAND'}
+					<path d="M90,55 L165,55 A80,80 0 0 1 165,215 L90,215 Z" class="fig-shape" />
+				{:else if f.gate === 'NOT'}
+					<polygon points="90,65 210,135 90,205" class="fig-shape" />
+				{:else}
+					<path d="M90,55 Q140,135 90,215 Q190,215 235,135 Q190,55 90,55 Z" class="fig-shape" />
+					{#if f.gate === 'XOR'}<path d="M70,55 Q120,135 70,215" fill="none" class="fig-line" />{/if}
+				{/if}
+				{#if f.gate === 'NAND' || f.gate === 'NOR' || f.gate === 'NOT'}
+					<circle cx={f.gate === 'NOT' ? 222 : 248} cy="135" r="12" class="fig-shape" />
+				{/if}
+				<line x1={f.gate === 'NOT' ? 234 : 260} y1="135" x2="292" y2="135" class="fig-line" />
+			{:else if f.shape === 'axes-point'}
+					<circle cx={150 + f.x * 25} cy={135 - f.y * 25} r="8" class="map-pin-dot" />
+				{:else}
+					<line x1="25" y1={135 - (f.m * -5 + f.b) * 25} x2="275"
+						y2={135 - (f.m * 5 + f.b) * 25} class="fig-line" />
+				{/if}
+			{:else if f.shape === 'unit-circle'}
+				{@const rad = (f.degrees * Math.PI) / 180}
+				<circle cx="150" cy="135" r="105" class="fig-shape" />
+				<line x1="30" y1="135" x2="270" y2="135" class="grid-line" />
+				<line x1="150" y1="15" x2="150" y2="255" class="grid-line" />
+				<line x1="150" y1="135" x2={150 + 105 * Math.cos(rad)} y2={135 - 105 * Math.sin(rad)} class="fig-line" />
+				<circle cx={150 + 105 * Math.cos(rad)} cy={135 - 105 * Math.sin(rad)} r="8" class="map-pin-dot" />
+				<text x="150" y="265" text-anchor="middle" class="fig-label">{f.degrees}°</text>
+			{:else if f.shape === 'wave'}
+				<line x1="20" y1="135" x2="285" y2="135" class="fig-line" />
+				<polyline class="fig-line" fill="none" points={Array.from({length: 61}, (_, i) => {
+					const deg = i * 12; const y = 135 - f.amplitude * 24 * Math.sin((deg / f.period) * 2 * Math.PI);
+					return `${20 + i * 4.4},${y}`; }).join(' ')} />
+			{:else if f.shape === 'triangle'}
+				<polygon points={f.points} class="fig-shape" />
+			{:else if f.shape === 'circle'}
+				<circle cx="150" cy="135" r="95" class="fig-shape" />
+			{:else if f.shape === 'angle'}
+				{@const rad = (f.degrees * Math.PI) / 180}
+				<line x1="60" y1="220" x2="270" y2="220" class="fig-line" />
+				<line x1="60" y1="220" x2={60 + 210 * Math.cos(rad)} y2={220 - 210 * Math.sin(rad)} class="fig-line" />
+				<circle cx="60" cy="220" r="7" class="map-pin-dot" />
+			{:else}
+				<polygon points={f.points} class="fig-shape" />
+				{#if f.label_top}<text x="150" y="45" text-anchor="middle" class="fig-label">{f.label_top}</text>{/if}
+				{#if f.label_side}<text x="18" y="140" text-anchor="middle" class="fig-label">{f.label_side}</text>{/if}
+			{/if}
+		</svg>
+	{/if}
+{/snippet}
+
+{#snippet gridMap(interactive: boolean)}
+	<svg class="canada-map" viewBox="0 0 1000 700" role="img" aria-label="Coordinate grid 0 to 10"
+		onclick={interactive ? mapClick : undefined}>
+		{#each Array(11) as _, i}
+			<line x1={i * 100} y1="0" x2={i * 100} y2="700" class="grid-line" />
+			<line x1="0" y1={i * 70} x2="1000" y2={i * 70} class="grid-line" />
+			<text x={i * 100 + 6} y="692" class="fig-label">{i}</text>
+			<text x="6" y={700 - i * 70 - 6} class="fig-label">{i}</text>
+		{/each}
+		{#if pinPos && interactive}
+			<circle cx={pinPos.x} cy={pinPos.y} r="16" class="map-pin-dot" />
+			<text x={pinPos.x} y={pinPos.y - 24} text-anchor="middle" font-size="34">📍</text>
+		{/if}
+	</svg>
+{/snippet}
+
+{#snippet canadaMap(regions: [string, string][], interactive: boolean)}
+	<svg class="canada-map" viewBox="0 0 1000 700" role="img"
+		aria-label="Simplified map of Canada"
+		onclick={interactive && item?.kind === 'map-pin' ? mapClick : undefined}>
+		{#each regions as [name, points], i}
+			<!-- svelte-ignore a11y_no_static_element_interactions -->
+			<polygon {points} class="map-region" tabindex={interactive ? 0 : -1}
+				role="button" aria-label={name}
+				onkeydown={(e) => { if (interactive && item?.kind !== 'map-pin' && (e.key === 'Enter' || e.key === ' ')) regionTap(name); }}
+				style={item?.kind === 'map-colour' && Object.values(matchPairs).includes(name)
+					? `fill:${MAP_COLOURS[Object.keys(matchPairs).findIndex((k) => matchPairs[k] === name) % MAP_COLOURS.length]}`
+					: item?.kind === 'map-label' && Object.values(matchPairs).includes(name)
+						? 'fill:var(--accent)' : ''}
+				onclick={interactive && item?.kind !== 'map-pin'
+					? () => regionTap(name) : undefined}>
+				<title>{name}</title>
+			</polygon>
+		{/each}
+		<ellipse cx="620" cy="120" rx="90" ry="34" class="map-region" />
+		<ellipse cx="760" cy="105" rx="70" ry="28" class="map-region" />
+		{#if pinPos && interactive}
+			<circle cx={pinPos.x} cy={pinPos.y} r="16" class="map-pin-dot" />
+			<text x={pinPos.x} y={pinPos.y - 24} text-anchor="middle" font-size="34">📍</text>
+		{/if}
+	</svg>
+{/snippet}
+
 {#snippet previewPanel(kind: 'skill' | 'template', id: string)}
 	<div class="preview">
 		<div class="row" style="justify-content:space-between;align-items:center">
@@ -1922,6 +2078,8 @@
 				{#each previewItems as it}
 					<li>
 						<p class="prompt">{it.prompt}</p>
+						{@render figureSvg(it.figure ?? '')}
+						{#if it.kind === 'grid-pin'}{@render gridMap(false)}{/if}
 						{#if it.kind === 'choice'}
 							<div class="choices">
 								{#each it.choices as c}<button class="big" disabled>{c}</button>{/each}
@@ -1933,6 +2091,9 @@
 								step={it.line_step} disabled />
 							<div class="row" style="justify-content:space-between">
 								<span>{it.line_min}</span><span>{it.line_max}</span></div>
+						{:else if it.kind === 'map-pin' || it.kind === 'map-label' || it.kind === 'map-colour'}
+							{@render canadaMap(it.kind === 'map-colour' ? LANDFORM_REGIONS : MAP_REGIONS, false)}
+							{#if it.left?.length}<p class="muted">Labels: {it.left.join(' · ')}</p>{/if}
 						{:else if it.kind === 'match'}
 							<div class="match">
 								<div>{#each it.left as l}<button class="big" disabled>{l}</button>{/each}</div>
@@ -2071,6 +2232,7 @@
 		<div class="progress"><div style="width:{(idx / playing.items.length) * 100}%"></div></div>
 
 		<p class="prompt">{item.prompt}</p>
+		{@render figureSvg(item.figure ?? '')}
 
 		{#if item.kind === 'choice'}
 			<div class="choices">
@@ -2131,6 +2293,44 @@
 			</div>
 			<button class="primary big" disabled={!!feedback?.done}
 				onclick={() => submit(JSON.stringify(matchPairs))}>Check matches</button>
+		{:else if item.kind === 'map-pin'}
+			<p class="muted">Tap the map to drop your pin, or pick from the list (keyboard friendly).</p>
+			{@render canadaMap(MAP_REGIONS, true)}
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done}
+						onclick={() => submit(c)}>{c}</button>
+				{/each}
+			</div>
+			<button class="primary big" disabled={!pinPos || !!feedback?.done}
+				onclick={() => pinPos && submit(`${pinPos.x},${pinPos.y}`)}>Place pin there 📍</button>
+		{:else if item.kind === 'grid-pin'}
+			<p class="muted">Tap the grid to drop your pin, or pick the coordinate from the list.</p>
+			{@render gridMap(true)}
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done} onclick={() => submit(c)}>{c}</button>
+				{/each}
+			</div>
+			<button class="primary big" disabled={!pinPos || !!feedback?.done}
+				onclick={() => pinPos && submit(`${pinPos.x},${pinPos.y}`)}>Place pin there 📍</button>
+		{:else if item.kind === 'map-label' || item.kind === 'map-colour'}
+			<p class="muted">Tap a {item.kind === 'map-colour' ? 'landform name' : 'label'}, then tap its region on the map. Dragging works by tapping in order — big targets, no fiddly dragging.</p>
+			<div class="choices">
+				{#each item.left as l, i}
+					<button class="big" class:active={matchSel === l}
+						class:paired={!!matchPairs[l]}
+						style={item.kind === 'map-colour' ? `border-color:${MAP_COLOURS[i % MAP_COLOURS.length]}` : ''}
+						draggable="true" ondragstart={() => (matchSel = l)}
+						onclick={() => (matchSel = l)}>
+						{l}{#if matchPairs[l]} → {matchPairs[l]}{/if}
+					</button>
+				{/each}
+			</div>
+			{@render canadaMap(item.kind === 'map-colour' ? LANDFORM_REGIONS : MAP_REGIONS, true)}
+			<button class="primary big" disabled={!!feedback?.done}
+				onclick={() => submit(JSON.stringify(matchPairs))}>
+				{item.kind === 'map-colour' ? 'Check my colours 🎨' : 'Check labels'}</button>
 		{/if}
 
 		{#if feedback}
@@ -3229,7 +3429,7 @@
 					<label>Province / territory
 						<select value={jurisdiction}
 							onchange={(e) => setJurisdiction(e.currentTarget.value)}>
-							{#each JURISDICTIONS as j}<option value={j}>{j}</option>{/each}
+							{#each JURISDICTIONS as j}<option value={j}>{j} ({curriculumEntries.filter((e: any) => e.jurisdiction === j).length})</option>{/each}
 						</select>
 					</label>
 					{#if canWriteContent && contentLevel === 'list'}
@@ -3341,8 +3541,8 @@
 						</table>
 					{:else}
 						<p class="muted">No reference entries yet for {jurisdiction}.
-							Ontario is seeded; other provinces land as their curricula
-							are distilled{canWriteContent ? ' — or add the first entry above' : ''}.</p>
+							all 13 provinces/territories are seeded; entries land here as curricula
+							are distilled further{canWriteContent ? ' — or add the first entry above' : ''}.</p>
 					{/if}
 				</div>
 			{/if}
@@ -4263,6 +4463,15 @@
 	.feedback.good { border-color: var(--good); }
 	.line { width: 100%; height: 3rem; accent-color: var(--accent); }
 	.line-value { font-size: 2.2rem; font-weight: 800; text-align: center; margin: 0.4rem; }
+	.figure { width: min(340px, 100%); height: auto; display: block; margin: 0 auto 1rem; }
+	.fig-shape { fill: #2a4a6a; stroke: #9fd0ff; stroke-width: 4; }
+	.fig-line { stroke: #9fd0ff; stroke-width: 5; stroke-linecap: round; }
+	.fig-label { fill: var(--text); font-size: 22px; }
+	.grid-line { stroke: #3a5a4a; stroke-width: 2; }
+	.canada-map { width: 100%; height: auto; background: #10222e; border-radius: 12px; margin-bottom: 1rem; cursor: pointer; }
+	.map-region { fill: #2a4a3a; stroke: #9fd8b4; stroke-width: 3; transition: fill .25s; }
+	.map-region:hover { fill: #3a6a4f; }
+	.map-pin-dot { fill: var(--accent); stroke: #fff; stroke-width: 3; }
 	.match { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem; }
 	.match div { display: grid; gap: 0.6rem; align-content: start; }
 	.match button.paired { border-color: var(--good); }
