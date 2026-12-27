@@ -2083,6 +2083,25 @@
 {/snippet}
 
 
+
+{#snippet fakeEmail(it: any)}
+	{@const e = typingFigure(it)}
+	<div class="fake-email" aria-label="Pretend email">
+		<div class="fake-email-head">
+			<span>📥 Fake inbox</span><span class="muted small">pretend mail — nothing here is real or clickable</span>
+		</div>
+		<p class="fake-email-from"><strong>{e.from_name}</strong>
+			<span class="muted">&lt;{e.from_addr}&gt;</span></p>
+		<p class="fake-email-subject">{e.subject}</p>
+		<p class="fake-email-body">{e.body}</p>
+		{#if e.link_text}
+			<p><span class="fake-link" title="Pretend link — in a real inbox, hover to see where it really goes">{e.link_text}</span>
+				<span class="muted small">→ really goes to <code>{e.link_url}</code></span></p>
+		{/if}
+		{#if e.attachment}<p class="muted">📎 Attachment: {e.attachment}</p>{/if}
+	</div>
+{/snippet}
+
 {#snippet figureSvg(figure: string)}
 	{#if figure}
 		{@const f = JSON.parse(figure)}
@@ -2256,6 +2275,14 @@
 								<div>{#each it.left as l}<button class="big" disabled>{l}</button>{/each}</div>
 								<div>{#each it.right as r}<button class="big" disabled>{r}</button>{/each}</div>
 							</div>
+						{:else if it.kind === 'email-safety' || it.kind === 'email-action'}
+							{@render fakeEmail(it)}
+							<div class="choices">
+								{#each it.choices as c}<button class="big" disabled>{c}</button>{/each}
+							</div>
+						{:else if it.kind === 'email-reply'}
+							{@render fakeEmail(it)}
+							<textarea class="entry" disabled placeholder="Write your reply…"></textarea>
 						{:else if it.kind === 'typing'}
 							<p class="typing-target preview-typing">{typingFigure(it).target}</p>
 							<p class="muted small">Hangman blanks in play; physical keyboard recommended.</p>
@@ -2399,7 +2426,24 @@
 		<p class="prompt" class:mono={item.prompt.includes('─')}>{item.prompt}</p>
 		{@render figureSvg(item.figure ?? '')}
 
-		{#if item.kind === 'choice'}
+		{#if item.kind === 'email-safety' || item.kind === 'email-action'}
+			{@render fakeEmail(item)}
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done}
+						onclick={() => submit(c)}>{c === 'Real' ? '✅ Real' : c === 'Scam' ? '🎣 Scam' : c === 'Phishing' ? '🪝 Phishing' : c === 'Spam' ? '🗑️ Spam' : c}</button>
+				{/each}
+			</div>
+		{:else if item.kind === 'email-reply'}
+			{@render fakeEmail(item)}
+			<div class="reply-box">
+				<label for="email-reply">✉️ Your reply</label>
+				<textarea id="email-reply" class="entry" rows="3" bind:value={entry}
+					disabled={!!feedback?.done} placeholder="Write a short, clear reply…"></textarea>
+				<button class="primary big" disabled={!!feedback?.done || !entry.trim()}
+					onclick={() => submit(entry)}>Send reply</button>
+			</div>
+		{:else if item.kind === 'choice'}
 			<div class="choices">
 				{#each item.choices as c}
 					<button class="big" disabled={!!feedback?.done}
@@ -4839,4 +4883,16 @@
 	@media (prefers-reduced-motion: reduce) {
 		.type-cell.wrong { transition: none; }
 	}
+
+	.fake-email { border: 1px solid var(--border, #444); border-radius: 12px;
+		padding: 1rem 1.1rem; margin: 0.8rem 0; text-align: left;
+		background: rgba(255,255,255,0.03); }
+	.fake-email-head { display: flex; justify-content: space-between; gap: 1rem;
+		border-bottom: 1px solid var(--border, #444); padding-bottom: 0.5rem; }
+	.fake-email-from { margin: 0.7rem 0 0.2rem; }
+	.fake-email-subject { font-weight: 700; font-size: 1.1rem; margin: 0.2rem 0; }
+	.fake-email-body { white-space: pre-wrap; }
+	.fake-link { color: #7cc4ff; text-decoration: underline dotted; cursor: not-allowed; }
+	.reply-box { display: grid; gap: 0.6rem; text-align: left; }
+	.reply-box textarea { width: 100%; }
 </style>

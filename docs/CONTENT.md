@@ -194,3 +194,15 @@ Travis ignores it too.
 
 
 Typing template (`typing`): hangman blanks, green/red keystroke feedback, home-row → sentences, accuracy/WPM scoring, optional hint keyboard and synthesized typewriter sound (mutable, low volume). Physical keyboard recommended. For a full course we link out to Typing Jungle (https://www.edclub.com/library/typing-jungle) instead of copying it.
+
+Fake inbox template (`email-safety`): pretend emails only — nothing
+is sent or received, links render as text with the real destination
+shown, never clickable. Modes: `classify` (Real / Scam / Phishing /
+Spam, explanation teaches the tells: sender-domain mismatch, urgency,
+prizes, password/PIN asks, gift cards, attachments), `reply`
+(read a question email, write a short reply; basic normalized
+exact/fuzzy grading, number words equal digits — no AI grading), and
+`inbox-actions` (open / archive / delete / star / report spam).
+Levels 1-4 span grades 3-12, Canadian contexts. Scenarios are
+curated in `src/engine.rs`; content_admin authors skills (mode +
+level) in Content today, new scenarios are a code/seed change.

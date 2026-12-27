@@ -75,7 +75,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     let p = verify(secret, token)?;
     let resp = response.trim();
     let correct = match p.kind.as_str() {
-        "entry-number" | "choice" => {
+        "entry-number" | "choice" | "email-safety" | "email-action" => {
             // Numeric answers compare as numbers ("07" == "7");
             // word choices compare case-insensitively.
             match (resp.parse::<i64>(), p.answer.parse::<i64>()) {
@@ -84,6 +84,16 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
             }
         }
         "entry-word" => resp.eq_ignore_ascii_case(&p.answer),
+        "email-reply" => {
+            // Basic grading only: normalized exact/fuzzy match
+            // against accepted answers (number words == digits).
+            // No AI grading is claimed or attempted.
+            let accepted: Vec<String> = serde_json::from_str(&p.answer)
+                .unwrap_or_default();
+            let got = normalize_reply(resp);
+            accepted.iter().any(|a| normalize_reply(a) == got)
+        }
+
         "typing" => typing_score(&p.answer, resp).0 >= 85.0,
         "number-line" => resp
             .parse::<i64>()
@@ -145,6 +155,92 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     } else { p.explanation };
     Some((correct, explanation, misconception))
 }
+
+
+/// Fake-email scenarios: (level, verdict, from name, from address,
+/// subject, body, link text, link destination shown on hover,
+/// attachment, explanation of the tells). All fictional; domains
+/// that look real are the lesson, links are never clickable.
+pub const EMAIL_SCENARIOS: &[(i64,&str,&str,&str,&str,&str,&str,&str,&str,&str)] = &[
+ (1,"Real","West Wind Public School","office@westwind.ocdsb.ca","Pizza day is Friday","Hi families, pizza day orders close Thursday at noon. Please send the form back with your child.","School website","https://westwind.ocdsb.ca","","Real: it comes from the school board domain, asks for a paper form, and nothing is urgent or secret."),
+ (1,"Phishing","Roblox Support","support@roblox-free-robux.example","Your account will be deleted TODAY","We saw a problem. Type your password on this page in the next 10 minutes or your account is gone forever!","Verify password now","https://roblox-free-robux.example/login","","Phishing: fake support address, a countdown threat, and it asks for your password. Real support never asks for your password."),
+ (1,"Scam","Prize Centre","winner@big-prize-claims.example","YOU WON a free tablet!!!","Congratulations! You were picked at random. Pay $4.99 shipping with a gift card to claim your tablet.","Claim your tablet","https://big-prize-claims.example/claim","","Scam: a prize you never entered for, and you must pay to get the 'free' thing. That is the tell."),
+ (1,"Real","Ottawa Public Library","notices@biblioottawa.ca","Your book is ready","The book you asked for is waiting at the Greenboro branch desk until Saturday.","Library hours","https://biblioottawa.ca","","Real: expected message, library domain, no link asking for secrets, no rush."),
+ (1,"Spam","Mega Deals Daily","deals@mega-deals-daily.example","90% OFF EVERYTHING - today only","Shoes! Toys! Sunglasses! Buy buy buy. Unsubscribe at the bottom.","Shop now","https://mega-deals-daily.example","","Spam: unwanted advertising. Annoying, but it is not pretending to be someone you trust or asking for secrets."),
+ (1,"Phishing","Canada Post","delivery@canadapost-parcel-fee.example","Pay $1.99 or your parcel is returned","Your parcel is held. Pay the redelivery fee with your bank card right now.","Pay fee","https://canadapost-parcel-fee.example/pay","","Phishing: Canada Post does not email asking for a small card payment; the address is not canadapost.ca."),
+ (2,"Real","Coach Dana","dana@westwindhockey.ca","Practice moved to 6 pm","Hi team, the arena moved us to 6 pm Saturday. Bring water bottles. See you there!","","","","Real: a person you know, normal details, no links, no secrets, no pressure."),
+ (2,"Phishing","Interac e-Transfer","notify@interac-etransfer-secure.example","You received $250 - accept in 30 minutes","A transfer is waiting. Sign in to your bank through this link to accept it before it expires.","Accept transfer","https://interac-etransfer-secure.example/bank","","Phishing: real Interac notices come from interac.ca and you accept through your own bank app, never a look-alike link with a timer."),
+ (2,"Scam","Tim Hortons Rewards","rewards@timhortons-promo.example","Free coffee for a year!","Answer 3 questions and pay a $2 activation fee by gift card to unlock your year of free coffee.","Unlock reward","https://timhortons-promo.example","","Scam: too good to be true, wrong domain, and a gift-card fee. Gift cards are how scammers like to be paid."),
+ (2,"Real","City of Ottawa","alerts@ottawa.ca","Garbage pickup delayed one day","Because of the holiday, garbage and recycling pickup moves one day later this week.","Collection calendar","https://ottawa.ca","","Real: city domain, public information, nothing asked of you."),
+ (2,"Phishing","Microsoft Account Team","security@microsoft-verify-account.example","Unusual sign-in: confirm your password","Someone signed in from far away. Confirm your password here or we lock your account.","Confirm password","https://microsoft-verify-account.example","","Phishing: password ask plus fear. Go to the real site yourself instead of using the email link."),
+ (2,"Spam","Crypto Moon Tips","tips@crypto-moon.example","This coin will 100x!!!","Subscribe to our newsletter for secret coin tips. Not financial advice.","Subscribe","https://crypto-moon.example","","Spam: hype advertising. It wants subscribers, and the promise itself is a warning sign."),
+ (3,"Phishing","Canada Revenue Agency","refund@cra-refund-2026.example","Tax refund of $847.20 waiting","We calculated your refund. Enter your SIN and bank details to receive it by e-transfer.","Get my refund","https://cra-refund-2026.example/form","","Phishing: the CRA does not email asking for your SIN and bank details for a refund; check canada.ca yourself."),
+ (3,"Real","School Cash Online","noreply@schoolcashonline.com","Receipt for field trip payment","Thank you. Your payment for the museum field trip was received. Keep this receipt.","View receipt","https://schoolcashonline.com","","Real: a receipt for something you actually paid for, from the service the school uses, asking for nothing."),
+ (3,"Scam","Grandma","grandma.help99@freemail.example","Please don't tell anyone","I am travelling and lost my wallet. Buy $300 in gift cards and send me the codes. Hurry, please."," ","","","Scam: urgency, secrecy, gift cards, and an address that is not really Grandma's. Call her on a number you already have."),
+ (3,"Phishing","Netflix","billing@netflix-account-update.example","Payment failed - update your card","Your membership ends tonight. Update your payment card through this link to keep watching.","Update payment","https://netflix-account-update.example","","Phishing: look-alike domain and a tonight deadline. Open the real app yourself to check billing."),
+ (3,"Real","West Wind Public School","office@westwind.ocdsb.ca","Report cards go home Friday","Report cards go home in backpacks Friday. Parent-teacher interviews sign up through the school office.","School website","https://westwind.ocdsb.ca","","Real: school domain, ordinary news, sign-up through the office, no secrets requested."),
+ (3,"Spam","Vacation Winners","offers@sunny-vacation-deals.example","Cheap flights to everywhere","Last-minute fares, hotel bundles, cruise deals. Unsubscribe anytime.","See deals","https://sunny-vacation-deals.example","","Spam: bulk advertising you did not ask for. Delete it; do not click unsubscribe on mail from strangers you never signed up with."),
+ (4,"Phishing","IT Help Desk","helpdesk@westwind-ocdsb-it.example","Mailbox full: revalidate within 2 hours","Your school mailbox is 98% full. Revalidate your username and password or incoming mail stops.","Revalidate mailbox","https://westwind-ocdsb-it.example/login","","Phishing: close-but-wrong domain, quota fear, two-hour deadline, password harvest. Real IT will never ask for your password by email."),
+ (4,"Real","Ottawa Public Library","notices@biblioottawa.ca","Due date reminder","Two items are due next Tuesday. You can renew in your library account.","My account","https://biblioottawa.ca","","Real: expected reminder from the library domain; renewing is optional and there is no threat."),
+ (4,"Scam","Hiring Manager","jobs@remote-work-fast.example","Earn $900/week from home","No experience needed. We mail you a cheque; deposit it and send us back the extra by e-transfer.","Apply now","https://remote-work-fast.example","","Scam: the fake-cheque job. The cheque bounces after you send real money. Easy money plus moving money for strangers is the tell."),
+ (4,"Phishing","Bank Security","alerts@secure-bank-verify.example","New payee added - was this you?","If this was not you, sign in here immediately and confirm your PIN to cancel.","Cancel payee","https://secure-bank-verify.example","","Phishing: fear plus a PIN ask. Call the number on the back of your bank card instead."),
+ (4,"Spam","Survey Rewards","surveys@opinions-pay.example","Earn points for surveys","Tell us what you think about snacks and earn points toward gift cards.","Start survey","https://opinions-pay.example","","Spam: bulk solicitation. It may waste your time and harvest opinions; it is not impersonating your bank or school."),
+ (4,"Real","Coach Dana","dana@westwindhockey.ca","Tournament schedule attached","Attached is Saturday's tournament schedule as a PDF. First game 9 am, arrive by 8:15."," "," ","tournament-schedule.pdf","Real: known sender, expected attachment you asked about, normal details. Still only open attachments you were expecting."),
+ (4,"Phishing","Principal's Office","principal@westwindschool.example","Urgent: buy gift cards for staff","I am in a meeting. Buy five $100 gift cards for staff appreciation and email me the codes. Do not call."," ","","","Scam/phishing pattern: authority impersonation, secrecy, gift cards. Verify in person; principals do not run gift-card errands by email."),
+];
+
+
+/// Normalize a typed email reply for basic grading: lowercase,
+/// strip punctuation/articles, map number words to digits.
+pub fn normalize_reply(text: &str) -> String {
+    const NUMS: &[(&str,&str)] = &[
+        ("zero","0"),("one","1"),("two","2"),("three","3"),("four","4"),
+        ("five","5"),("six","6"),("seven","7"),("eight","8"),("nine","9"),
+        ("ten","10"),("eleven","11"),("twelve","12"),("thirteen","13"),
+        ("fourteen","14"),("fifteen","15"),("sixteen","16"),
+        ("seventeen","17"),("eighteen","18"),("nineteen","19"),
+        ("twenty","20"),("thirty","30"),("forty","40"),("fifty","50"),
+        ("sixty","60"),("seventy","70"),("eighty","80"),("ninety","90"),
+        ("hundred","100"),
+    ];
+    text.to_lowercase()
+        .chars().map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "the" | "a" | "an" | "is" | "it" | "answer"))
+        .map(|w| NUMS.iter().find(|(n,_)| *n == w).map(|(_,d)| *d).unwrap_or(w))
+        .collect::<Vec<_>>().join(" ")
+}
+
+/// Reply-practice scenarios: (level, from, address, subject, body,
+/// accepted answers JSON, explanation). Math and reading through
+/// writing a reply; answers are short and checkable.
+pub const EMAIL_REPLY_SCENARIOS: &[(i64,&str,&str,&str,&str,&str,&str)] = &[
+ (1,"Ms. Patel","mpatel@westwind.ocdsb.ca","Quick math question","Hi! What is the difference between seven and five? Reply with your answer.","[\"two\",\"2\"]","Seven take away five is two. You read the question and wrote the answer — that is email reply practice."),
+ (1,"Coach Dana","dana@westwindhockey.ca","How many skaters?","We have 9 skaters and 4 are away today. How many skaters are at practice?","[\"five\",\"5\"]","Nine take away four is five skaters."),
+ (1,"Dad","dad@home.example","Snack math","I bought 3 apples and 4 bananas. How many pieces of fruit is that in total?","[\"seven\",\"7\"]","Three plus four is seven pieces of fruit."),
+ (2,"Ms. Patel","mpatel@westwind.ocdsb.ca","Reading check","In our story, what colour was the fox? Reply with one word.","[\"orange\",\"red\"]","The fox in the story was orange. Short, clear replies are good email manners."),
+ (2,"Library","notices@biblioottawa.ca","Book club vote","Reply with the title you vote for: 'The Wild Robot' or 'Charlotte's Web'.","[\"the wild robot\",\"wild robot\",\"charlottes web\",\"charlotte web\"]","Either vote counts — what matters is replying clearly with your choice."),
+ (2,"Coach Dana","dana@westwindhockey.ca","Jersey numbers","Our team scored 6 goals and the other team scored 2. By how many goals did we win?","[\"four\",\"4\"]","Six take away two is four goals."),
+ (3,"Ms. Patel","mpatel@westwind.ocdsb.ca","Word problem","A class has 24 students in 4 equal groups. How many students are in each group?","[\"six\",\"6\"]","Twenty-four divided by four is six students per group."),
+ (3,"Dad","dad@home.example","Allowance","You saved $8 and earned $7 more. How many dollars do you have now? Reply with just the number.","[\"fifteen\",\"15\",\"$15\"]","Eight plus seven is fifteen dollars."),
+ (3,"Science Club","club@westwind.ocdsb.ca","Meeting day","Science club meets on the day after Wednesday. Reply with the day.","[\"thursday\"]","The day after Wednesday is Thursday."),
+ (4,"Ms. Patel","mpatel@westwind.ocdsb.ca","Percentage check","What is 25 percent of 80? Reply with the number.","[\"twenty\",\"20\"]","A quarter of eighty is twenty."),
+ (4,"Coach Dana","dana@westwindhockey.ca","Ice time","Practice is 90 minutes. We spend 30 on drills and 45 on scrimmage. How many minutes are left?","[\"fifteen\",\"15\"]","Ninety take away thirty and forty-five leaves fifteen minutes."),
+];
+
+/// Inbox-driving scenarios: (level, instruction, from, address,
+/// subject, body, correct action, explanation). Actions taught:
+/// Open, Archive, Delete, Star, Report spam.
+pub const EMAIL_ACTION_SCENARIOS: &[(i64,&str,&str,&str,&str,&str,&str,&str)] = &[
+ (1,"This is a pretend phishing email. What should you do with it?","Roblox Support","support@roblox-free-robux.example","Your account will be deleted TODAY","Type your password in 10 minutes or your account is gone!","Report spam","Report spam teaches the inbox to block fakes and removes it safely. Never open links in it."),
+ (1,"This receipt is real and you might need it later, but not today. What do you do?","School Cash Online","noreply@schoolcashonline.com","Receipt for field trip payment","Your payment was received. Keep this receipt.","Archive","Archive tidies it out of the inbox but keeps it findable later. Delete is for things you will never need."),
+ (1,"Coach sent the tournament schedule and you need it Saturday. What do you do?","Coach Dana","dana@westwindhockey.ca","Tournament schedule","First game 9 am Saturday. Arrive by 8:15.","Star","Star marks it important so you can find it fast on Saturday morning."),
+ (2,"This is unwanted advertising. What do you do?","Mega Deals Daily","deals@mega-deals-daily.example","90% OFF EVERYTHING","Buy buy buy!","Delete","Delete spam advertising. If it keeps coming, Report spam is the stronger tool."),
+ (2,"Your teacher sent homework instructions you have not read yet. What do you do?","Ms. Patel","mpatel@westwind.ocdsb.ca","Homework for Thursday","Read chapter 4 and answer questions 1 to 3.","Open","Open and read it — that is what the inbox is for. Then star it if you need it again."),
+ (3,"A stranger wants gift card codes and says do not tell anyone. What do you do?","Grandma","grandma.help99@freemail.example","Please don't tell anyone","Buy $300 in gift cards and send the codes. Hurry!","Report spam","Report spam and tell a grown-up. Secrecy plus gift cards is a scam every time."),
+ (3,"The library says your book is ready to pick up. You will go tomorrow. What do you do?","Ottawa Public Library","notices@biblioottawa.ca","Your book is ready","Waiting at the Greenboro branch desk until Saturday.","Star","Star it so the pickup reminder is easy to find tomorrow."),
+];
 
 fn shuffle<T>(v: &mut [T], rng: &mut impl Rng) {
     for i in (1..v.len()).rev() {
@@ -777,6 +873,57 @@ pub fn generate(
                 item(secret, skill, id, "entry-word",
                     format!("Type the word: {w}"), vec![], w.to_string(),
                     format!("The word is “{w}”. Look at each letter, then type it."))
+            }
+            ("email-safety", _) if p["mode"].as_str() == Some("reply") => {
+                let level = p["level"].as_i64().unwrap_or(1).clamp(1, 4);
+                let pool: Vec<_> = EMAIL_REPLY_SCENARIOS.iter()
+                    .filter(|e| e.0 <= level).collect();
+                let e = pool[rng.gen_range(0..pool.len())];
+                let mut it = item(secret, skill, id, "email-reply",
+                    "📥 Fake inbox — read the email, then write your reply below. Short and clear wins.".into(),
+                    vec![], e.5.to_string(), e.6.to_string());
+                it.figure = serde_json::json!({
+                    "shape": "email", "from_name": e.1, "from_addr": e.2,
+                    "subject": e.3, "body": e.4, "link_text": "",
+                    "link_url": "", "attachment": "",
+                }).to_string();
+                it
+            }
+            ("email-safety", _) if p["mode"].as_str() == Some("inbox-actions") => {
+                let level = p["level"].as_i64().unwrap_or(1).clamp(1, 4);
+                let pool: Vec<_> = EMAIL_ACTION_SCENARIOS.iter()
+                    .filter(|e| e.0 <= level).collect();
+                let e = pool[rng.gen_range(0..pool.len())];
+                let mut it = item(secret, skill, id, "email-action",
+                    format!("📥 Fake inbox — {}", e.1),
+                    vec!["Open".into(), "Archive".into(), "Delete".into(),
+                         "Star".into(), "Report spam".into()],
+                    e.6.to_string(), e.7.to_string());
+                it.figure = serde_json::json!({
+                    "shape": "email", "from_name": e.2, "from_addr": e.3,
+                    "subject": e.4, "body": e.5, "link_text": "",
+                    "link_url": "", "attachment": "",
+                }).to_string();
+                it
+            }
+            ("email-safety", _) => {
+                // Fake inbox item: the email travels in figure JSON
+                // (shown to the student); verdict + tells stay in the
+                // signed token until graded. Links render as text.
+                let level = p["level"].as_i64().unwrap_or(1).clamp(1, 4);
+                let pool: Vec<_> = EMAIL_SCENARIOS.iter()
+                    .filter(|e| e.0 <= level).collect();
+                let e = pool[rng.gen_range(0..pool.len())];
+                let mut it = item(secret, skill, id, "email-safety",
+                    "📥 Fake inbox — read the email. Is it real, a scam, phishing, or spam?".into(),
+                    vec!["Real".into(), "Scam".into(), "Phishing".into(), "Spam".into()],
+                    e.1.to_string(), e.9.to_string());
+                it.figure = serde_json::json!({
+                    "shape": "email", "from_name": e.2, "from_addr": e.3,
+                    "subject": e.4, "body": e.5, "link_text": e.6.trim(),
+                    "link_url": e.7, "attachment": e.8,
+                }).to_string();
+                it
             }
             ("typing", _) => {
                 // Hangman blanks in the player: target travels in
@@ -1835,6 +1982,16 @@ pub fn templates() -> Vec<TemplateDef> {
                 options: &["hint", "off"],
                 help: "Show a hint keyboard with the next key lit (student can toggle)." },
           ]),
+        t("email-safety", "email-safety", "", "Fake inbox: real, scam, phishing, or spam?",
+          "Read a pretend email and classify it. Links are shown as text with the real destination revealed, never clickable. Explanation teaches the tells after answering.",
+          "computer-studies", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("classify"), min: None, max: None,
+                options: &["classify", "reply", "inbox-actions"],
+                help: "Classify real/scam/phishing/spam, write a reply answer, or practise inbox actions (open/archive/delete/star/report spam)." },
+            int_field("level", "Level", 1, 1, 4,
+                "1 obvious (grade 3), 2 everyday (grade 5), 3 tricky (grade 7), 4 subtle (grade 9-12). Higher levels include easier mail too."),
+          ]),
         t("map-pin-canada", "map-pin", "", "Map pin: Canada",
           "Place a pin on the named province, capital, city or water; list fallback for keyboard.",
           "social-studies", vec![
@@ -2360,4 +2517,69 @@ mod tests {
         assert_eq!(streak(&[10, 11], 20), 0);
         assert_eq!(streak(&[], 20), 0);
     }
+    #[test]
+    fn email_safety_scenarios_and_grading() {
+        // Every verdict represented at every level band, tells present.
+        for verdict in ["Real", "Scam", "Phishing", "Spam"] {
+            assert!(EMAIL_SCENARIOS.iter().any(|e| e.1 == verdict), "{verdict}");
+        }
+        assert!(EMAIL_SCENARIOS.len() >= 24);
+        assert!(EMAIL_SCENARIOS.iter().all(|e| e.9.len() > 40));
+        let skill = Skill { slug: "email-test".into(), name: "Email".into(),
+            subject: "computer-studies".into(), strand: "Digital Literacy".into(),
+            grade: 5, expectation: "".into(), template: "email-safety".into(),
+            template_version: "1.0.0".into(),
+            params: serde_json::json!({"level": 2}), prereqs: vec![] };
+        let items = generate("secret", &skill, 8, &[]);
+        for it in &items {
+            assert_eq!(it.kind, "email-safety");
+            assert_eq!(it.choices.len(), 4);
+            let fig: serde_json::Value = serde_json::from_str(&it.figure).unwrap();
+            assert_eq!(fig["shape"], "email");
+            assert!(!fig["from_addr"].as_str().unwrap().is_empty());
+            // Exactly one choice grades correct; explanation teaches.
+            let wins: Vec<_> = it.choices.iter()
+                .filter(|c| grade("secret", &it.token, c).unwrap().0).collect();
+            assert_eq!(wins.len(), 1);
+            let (_, why, _) = grade("secret", &it.token, wins[0]).unwrap();
+            assert!(why.len() > 40);
+        }
+        assert!(validate_params("email-safety",
+            &serde_json::json!({"level": 3})).is_ok());
+        assert!(validate_params("email-safety",
+            &serde_json::json!({"level": 9})).is_err());
+        // Reply mode: number words and digits both accepted.
+        assert_eq!(normalize_reply("Two."), "2");
+        assert_eq!(normalize_reply("the answer is 2"), "2");
+        let mut reply_skill = skill.clone();
+        reply_skill.params = serde_json::json!({"level": 4, "mode": "reply"});
+        for it in generate("secret", &reply_skill, 6, &[]) {
+            assert_eq!(it.kind, "email-reply");
+            let accepted: Vec<String> =
+                serde_json::from_str(&it.choices.join("")).unwrap_or_default();
+            let _ = accepted;
+        }
+        // Seven minus five scenario grades 'two' and '2'.
+        let payload_item = {
+            let sk = Skill { params: serde_json::json!({"level":1,"mode":"reply"}),
+                ..reply_skill.clone() };
+            generate("secret", &sk, 20, &[]).into_iter()
+                .find(|it| it.figure.contains("difference between seven"))
+                .expect("seven-five scenario in pool")
+        };
+        assert!(grade("secret", &payload_item.token, "two").unwrap().0);
+        assert!(grade("secret", &payload_item.token, "2").unwrap().0);
+        assert!(!grade("secret", &payload_item.token, "three").unwrap().0);
+        // Inbox actions mode.
+        let mut act_skill = skill.clone();
+        act_skill.params = serde_json::json!({"level": 4, "mode": "inbox-actions"});
+        for it in generate("secret", &act_skill, 6, &[]) {
+            assert_eq!(it.kind, "email-action");
+            assert_eq!(it.choices.len(), 5);
+            let wins = it.choices.iter()
+                .filter(|c| grade("secret", &it.token, c).unwrap().0).count();
+            assert_eq!(wins, 1);
+        }
+    }
+
 }

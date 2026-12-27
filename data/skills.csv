@@ -126,3 +126,9 @@ typing-top-bottom-3,Typing: top and bottom rows,computer-studies,Digital Literac
 typing-words-4,Typing: words,computer-studies,Digital Literacy,4,Keyboarding word fluency accuracy first,typing,"{""mode"":""words"",""length"":6,""advance"":""correct-only"",""keyboard"":""hint""}",typing-top-bottom-3
 typing-sentences-6,Typing: sentences,computer-studies,Digital Literacy,6,Keyboarding sentences capitals punctuation WPM accuracy,typing,"{""mode"":""sentences"",""length"":6,""advance"":""allow-errors"",""keyboard"":""hint""}",typing-words-4
 typing-fluency-9,Typing: fluency,computer-studies,Digital Literacy,9,Keyboarding fluency WPM accuracy mixed text,typing,"{""mode"":""mixed"",""length"":10,""advance"":""allow-errors"",""keyboard"":""off""}",typing-sentences-6
+email-safety-3,Fake inbox: spot the fake,computer-studies,Digital Literacy,3,Classify real scam phishing spam email tells,email-safety,"{""level"":1,""mode"":""classify""}",digital-safety-patterns-3
+email-reply-3,Email reply practice,computer-studies,Digital Literacy,3,Read email question write short reply math and reading,email-safety,"{""level"":2,""mode"":""reply""}",email-safety-3
+email-actions-4,Driving the inbox,computer-studies,Digital Literacy,4,Open archive delete star report spam inbox actions,email-safety,"{""level"":2,""mode"":""inbox-actions""}",email-safety-3
+email-safety-6,Fake inbox: tricky mail,computer-studies,Digital Literacy,6,Classify tricky phishing scam spam sender domain urgency,email-safety,"{""level"":3,""mode"":""classify""}",email-actions-4
+email-safety-9,Fake inbox: subtle fakes,computer-studies,Digital Literacy,9,Classify subtle phishing impersonation fake cheque gift cards,email-safety,"{""level"":4,""mode"":""classify""}",email-safety-6
+email-reply-9,Email reply fluency,computer-studies,Digital Literacy,9,Reply with computed answers percentages multi-step,email-safety,"{""level"":4,""mode"":""reply""}",email-reply-3
