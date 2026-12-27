@@ -42,3 +42,47 @@ science-snc1w-vocab,SNC1W science vocabulary,science,A. STEM Skills (SNC1W),9,A1
 music-note-names-1,Note names and music words,music,Reading Notation,1,Elements of music: pitch,match,"{""op"":""vocab""}",
 music-rhythm-4,Rhythm word meanings,music,Rhythm,4,Elements of music: duration,match,"{""op"":""vocab""}",music-note-names-1
 music-ami1o-vocab,AMI1O music vocabulary,music,Elements of Music (AMI1O),9,Creating and performing,match,"{""op"":""vocab""}",music-rhythm-4
+social-community-1,Community helpers and places,social-studies,A. Heritage and Identity,1,Community roles and places,choice,"{""op"":""social"",""level"":1}",
+social-map-words-2,Map words and directions,social-studies,B. People and Environments,2,Map directions and legend,choice,"{""op"":""social"",""level"":2}",social-community-1
+social-canada-symbols-3,Canadian symbols and map basics,social-studies,A. Heritage and Identity,3,Canadian symbols and geography,choice,"{""op"":""social"",""level"":3}",social-map-words-2
+social-vocab-match-3,Geography word meanings,social-studies,B. People and Environments,3,Geography vocabulary,match,"{""op"":""vocab""}",social-map-words-2
+social-timeline-4,Timelines and sources,social-studies,A. Heritage and Identity,4,Timeline ordering and primary sources,choice,"{""op"":""social"",""level"":4}",social-canada-symbols-3
+social-governments-6,Levels of government,social-studies,B. People and Environments,6,Municipal provincial federal roles,choice,"{""op"":""social"",""level"":6}",social-timeline-4
+social-source-evidence-9,Source and evidence thinking,social-studies,A. Heritage and Identity,9,Source analysis and chronological thinking,choice,"{""op"":""social"",""level"":9}",social-governments-6
+map-pin-provinces-3,Map pin: provinces and territories,social-studies,B. People and Environments,3,Locate provinces and territories,map-pin,"{""pool"":""provinces"",""tolerance"":110}",social-map-words-2
+map-label-provinces-4,Map labels: provinces and territories,social-studies,B. People and Environments,4,Label provinces and territories,map-label,"{""set"":""provinces""}",map-pin-provinces-3
+map-pin-capitals-5,Map pin: capital cities,social-studies,B. People and Environments,5,Locate capital cities,map-pin,"{""pool"":""capitals"",""tolerance"":80}",map-label-provinces-4
+map-label-capitals-6,Map labels: capitals on regions,social-studies,B. People and Environments,6,Match capitals to regions,map-label,"{""set"":""capitals""}",map-pin-capitals-5
+map-pin-canada-9,Map pin: Canada places and waters,social-studies,B. People and Environments,9,Locate places oceans and bays,map-pin,"{""pool"":""all"",""tolerance"":70}",map-label-capitals-6
+map-colour-landforms-5,Colour Canada's landform regions,social-studies,B. People and Environments,5,Landform regions of Canada,map-colour,"{}",map-label-provinces-4
+geometry-shape-names-1,Shape names,mathematics,E. Spatial Sense,1,Two-dimensional shapes,geometry-shape,"{""mode"":""name""}",
+geometry-shape-sides-2,Counting sides,mathematics,E. Spatial Sense,2,Shape properties,geometry-shape,"{""mode"":""sides""}",geometry-shape-names-1
+geometry-properties-4,Shape properties and transformations,mathematics,E. Spatial Sense,4,Properties translations reflections rotations,geometry-shape,"{""mode"":""properties""}",geometry-shape-sides-2
+geometry-perimeter-4,Perimeter of rectangles,mathematics,E. Spatial Sense,4,Perimeter,geometry-measure,"{""ask"":""perimeter""}",geometry-shape-sides-2
+geometry-area-5,Area of rectangles,mathematics,E. Spatial Sense,5,Area,geometry-measure,"{""ask"":""area""}",geometry-perimeter-4
+geometry-angles-6,Estimating angles,mathematics,E. Spatial Sense,6,Angles acute right obtuse,geometry-angle,"{}",geometry-properties-4
+geometry-coordinates-7,Coordinate grid pins,mathematics,E. Spatial Sense,7,Cartesian coordinates,grid-pin,"{}",geometry-angles-6
+geometry-measure-9,Perimeter and area fluency,mathematics,E. Spatial Sense,9,Measurement fluency,geometry-measure,"{""ask"":""area""}",geometry-area-5|geometry-coordinates-7
+algebra-expressions-7,Algebraic expressions,mathematics,C. Algebra,7,Evaluate expressions,algebra-entry,"{""mode"":""evaluate""}",one-step-equations-8
+algebra-solve-8,Solving equations,mathematics,C. Algebra,8,One and two-step equations,algebra-entry,"{""mode"":""solve2""}",algebra-expressions-7
+graph-read-point-7,Reading points on a graph,mathematics,C. Algebra,7,Coordinates and plotting,graph-point,"{}",geometry-coordinates-7
+graph-line-9,Graphing lines y = mx + b,mathematics,C. Algebra,9,Slope and intercept,graph-line,"{""ask"":""equation""}",graph-read-point-7|mth1w-linear-relations
+polynomials-10,Polynomial values,mathematics,C. Algebra,10,Polynomials,algebra-entry,"{""mode"":""poly-evaluate""}",algebra-solve-8
+factoring-10,Factoring quadratics,mathematics,C. Algebra,10,Factoring,algebra-choice,"{""mode"":""factor""}",polynomials-10
+vectors-matrices-12,Vectors and matrices intro,mathematics,C. Algebra,12,Vectors and matrices starter,algebra-choice,"{""mode"":""vectors""}",factoring-10
+trig-ratios-9,Right-triangle trig ratios,mathematics,E. Spatial Sense,9,Sin cos tan ratios,trig-choice,"{""mode"":""ratio"",""unit"":""degrees""}",geometry-angles-6
+trig-special-11,Special angles in degrees,mathematics,C. Algebra,11,Unit circle special values,trig-choice,"{""mode"":""special"",""unit"":""degrees""}",trig-ratios-9
+trig-radians-12,Special angles in radians,mathematics,C. Algebra,12,Radian measure,trig-choice,"{""mode"":""special"",""unit"":""radians""}",trig-special-11
+trig-convert-12,Degrees and radians conversion,mathematics,C. Algebra,12,Angle unit conversion,trig-choice,"{""mode"":""convert"",""unit"":""degrees""}",trig-radians-12
+trig-graph-12,Sine graph amplitude and period,mathematics,C. Algebra,12,Circular functions graphs,trig-choice,"{""mode"":""graph"",""unit"":""degrees""}",trig-convert-12
+binary-basics-6,Binary numbers,computer-studies,Number Systems,6,Base 2 place value,computing-choice,"{""mode"":""binary""}",integer-fluency-8
+binary-write-7,Writing binary,computer-studies,Number Systems,7,Decimal to binary,computing-entry,"{""mode"":""binary""}",binary-basics-6
+hex-basics-8,Hexadecimal numbers,computer-studies,Number Systems,8,Base 16 conversion,computing-choice,"{""mode"":""hex""}",binary-write-7
+hex-write-9,Writing hexadecimal,computer-studies,Number Systems,9,Decimal to hex,computing-entry,"{""mode"":""hex""}",hex-basics-8
+boolean-logic-8,Boolean AND OR NOT XOR,computer-studies,Boolean Logic,8,Truth tables,computing-choice,"{""mode"":""boolean""}",binary-basics-6
+logic-gates-10,Logic gate symbols,computer-studies,Logic Gates,10,AND OR NOT XOR NAND NOR gates,computing-choice,"{""mode"":""gates""}",boolean-logic-8|hex-basics-8
+octal-chmod-10,Octal (the chmod one),computer-studies,Number Systems,10,Base 8 conversion chmod flavour,computing-entry,"{""mode"":""octal""}",hex-write-9
+digital-keyboard-files-1,Keyboard and files basics,computer-studies,Digital Literacy,1,Keyboarding and file folder concepts,computing-choice,"{""mode"":""digital"",""level"":1}",
+digital-safety-patterns-3,Internet safety and patterns,computer-studies,Digital Literacy,3,Safety scenarios and unplugged patterns,computing-choice,"{""mode"":""digital"",""level"":3}",digital-keyboard-files-1
+digital-coding-spreadsheet-6,Coding sequences and spreadsheet cells,computer-studies,Digital Literacy,6,Sequences loops cell basics,computing-choice,"{""mode"":""digital"",""level"":6}",digital-safety-patterns-3
+digital-literacy-9,Digital literacy fluency,computer-studies,Digital Literacy,9,Safety formulas and coding thinking,computing-choice,"{""mode"":""digital"",""level"":9}",digital-coding-spreadsheet-6

@@ -40,6 +40,8 @@ pub struct Item {
     pub line_min: i64,
     pub line_max: i64,
     pub line_step: i64,
+    /// JSON figure spec for geometry templates (drawn as SVG).
+    pub figure: String,
     pub token: String,
 }
 
@@ -86,10 +88,28 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
             .parse::<i64>()
             .map(|a| (a - p.answer.parse::<i64>().unwrap_or(0)).abs() <= p.tolerance)
             .unwrap_or(false),
-        "match" => {
+        "match" | "map-label" | "map-colour" => {
             let want: serde_json::Value = serde_json::from_str(&p.answer).ok()?;
             let got: serde_json::Value = serde_json::from_str(resp).unwrap_or_default();
             want == got
+        }
+        "map-pin" | "grid-pin" => {
+            // Answer JSON {name,x,y}; response is either "x,y" in
+            // 0..1000 map space (distance within tolerance) or the
+            // place name from the keyboard/list fallback.
+            let want: serde_json::Value = serde_json::from_str(&p.answer).ok()?;
+            if resp.eq_ignore_ascii_case(want["name"].as_str().unwrap_or("")) {
+                true
+            } else if let Some((xs, ys)) = resp.split_once(',') {
+                match (xs.trim().parse::<f64>(), ys.trim().parse::<f64>()) {
+                    (Ok(x), Ok(y)) => {
+                        let dx = x - want["x"].as_f64().unwrap_or(0.0);
+                        let dy = y - want["y"].as_f64().unwrap_or(0.0);
+                        (dx * dx + dy * dy).sqrt() <= p.tolerance as f64
+                    }
+                    _ => false,
+                }
+            } else { false }
         }
         _ => false,
     };
@@ -100,7 +120,24 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     } else {
         "wrong-choice".to_string()
     };
-    Some((correct, p.explanation, misconception))
+    let explanation = if p.kind == "map-label" || p.kind == "map-colour" {
+        // Score per label in the explanation even though the item
+        // counts correct only when every label lands home.
+        let want: serde_json::Value = serde_json::from_str(&p.answer).unwrap_or_default();
+        let got: serde_json::Value = serde_json::from_str(resp).unwrap_or_default();
+        let mut parts = Vec::new(); let mut right = 0; let mut total = 0;
+        if let Some(obj) = want.as_object() {
+            for (label, region) in obj {
+                total += 1;
+                let ok = got.get(label) == Some(region);
+                if ok { right += 1; }
+                parts.push(format!("{} {} {}", if ok {"✓"} else {"✗"}, label,
+                    region.as_str().unwrap_or("")));
+            }
+        }
+        format!("{right} of {total} right: {}.", parts.join(", "))
+    } else { p.explanation };
+    Some((correct, explanation, misconception))
 }
 
 fn shuffle<T>(v: &mut [T], rng: &mut impl Rng) {
@@ -145,6 +182,7 @@ fn item(
         line_min: 0,
         line_max: 100,
         line_step: 1,
+        figure: String::new(),
         token: sign(
             secret,
             &Payload {
@@ -182,6 +220,68 @@ const PLURALS: &[(&str, &str)] = &[
     ("cat", "cats"), ("box", "boxes"), ("baby", "babies"), ("leaf", "leaves"),
     ("dog", "dogs"), ("bus", "buses"), ("city", "cities"), ("wolf", "wolves"),
     ("book", "books"), ("wish", "wishes"), ("berry", "berries"), ("man", "men"),
+];
+
+
+// Canada places in 1000x700 simplified-map space (own shapes in
+// the web UI, no external tiles). (name, pool, x, y)
+pub const PLACES: &[(&str, &str, i64, i64)] = &[
+    ("British Columbia","provinces",95,430),("Alberta","provinces",195,430),
+    ("Saskatchewan","provinces",280,445),("Manitoba","provinces",365,445),
+    ("Ontario","provinces",530,510),("Quebec","provinces",690,450),
+    ("New Brunswick","provinces",805,495),("Nova Scotia","provinces",855,540),
+    ("Prince Edward Island","provinces",838,505),
+    ("Newfoundland and Labrador","provinces",905,420),
+    ("Yukon","provinces",85,195),("Northwest Territories","provinces",285,205),
+    ("Nunavut","provinces",560,185),
+    ("Victoria","capitals",80,505),("Edmonton","capitals",190,395),
+    ("Regina","capitals",280,475),("Winnipeg","capitals",365,475),
+    ("Toronto","capitals",550,555),("Ottawa","capitals",605,530),
+    ("Quebec City","capitals",700,480),("Fredericton","capitals",802,500),
+    ("Halifax","capitals",858,548),("Charlottetown","capitals",840,508),
+    ("St. John's","capitals",918,460),("Whitehorse","capitals",75,220),
+    ("Yellowknife","capitals",235,265),("Iqaluit","capitals",725,255),
+    ("Vancouver","cities",85,480),("Calgary","cities",185,455),
+    ("Montreal","cities",660,515),("Churchill","cities",400,330),
+    ("Pacific Ocean","waters",35,380),("Atlantic Ocean","waters",935,570),
+    ("Arctic Ocean","waters",450,55),("Hudson Bay","waters",475,330),
+    ("Great Lakes","waters",520,560),
+];
+// (label, region) for map-label: capitals onto their province.
+pub const CAPITAL_REGIONS: &[(&str, &str)] = &[
+    ("Victoria","British Columbia"),("Edmonton","Alberta"),
+    ("Regina","Saskatchewan"),("Winnipeg","Manitoba"),
+    ("Toronto","Ontario"),("Ottawa","Ontario"),("Quebec City","Quebec"),
+    ("Fredericton","New Brunswick"),("Halifax","Nova Scotia"),
+    ("Charlottetown","Prince Edward Island"),
+    ("St. John's","Newfoundland and Labrador"),("Whitehorse","Yukon"),
+    ("Yellowknife","Northwest Territories"),("Iqaluit","Nunavut"),
+];
+pub const LANDFORMS: &[&str] = &["Prairies","Canadian Shield","Cordillera",
+    "Great Lakes-St. Lawrence Lowlands","Appalachians","Arctic Lowlands",
+    "Innuitian Mountains"];
+pub const REGION_NAMES: &[&str] = &["British Columbia","Alberta",
+    "Saskatchewan","Manitoba","Ontario","Quebec","New Brunswick",
+    "Nova Scotia","Prince Edward Island","Newfoundland and Labrador",
+    "Yukon","Northwest Territories","Nunavut"];
+// Social studies choice bank: (grade, prompt, answer, choices, why)
+const SOCIAL: &[(i64,&str,&str,&[&str],&str)] = &[
+ (1,"Who helps keep our community safe from fires?","firefighter",&["firefighter","baker","pilot","farmer"],"Firefighters respond to fires and emergencies."),
+ (1,"Which place do we borrow books from?","library",&["library","bakery","garage","farm"],"Libraries lend books to the community."),
+ (2,"On a map, which direction is usually at the top?","north",&["north","south","east","west"],"Most maps put north at the top; check the compass rose."),
+ (2,"What does a map legend do?","explains the symbols",&["explains the symbols","shows the weather","lists people's names","counts the houses"],"A legend explains what map symbols and colours mean."),
+ (3,"Which symbol on a Canadian flag is a leaf?","maple leaf",&["maple leaf","oak leaf","pine cone","snowflake"],"The red maple leaf is Canada's national symbol."),
+ (3,"A timeline shows events in what order?","the order they happened",&["the order they happened","alphabetical order","biggest to smallest","random order"],"Timelines order events by when they happened."),
+ (4,"Which came first?","Confederation (1867)",&["Confederation (1867)","Canada's flag adopted (1965)","first Moon landing (1969)","Charter of Rights (1982)"],"Confederation in 1867 came before the others."),
+ (4,"What is a primary source?","something made at the time, like a diary",&["something made at the time, like a diary","a textbook written later","a movie about the past","a rumour"],"Primary sources were created during the time studied."),
+ (5,"Which is the best evidence for how people lived 100 years ago?","a photograph from that time",&["a photograph from that time","a modern cartoon","a guess","today's weather report"],"A period photograph is direct evidence."),
+ (5,"Who leads a municipal (city/town) government?","mayor",&["mayor","premier","prime minister","principal"],"Mayors lead municipal governments."),
+ (6,"Who leads a provincial government?","premier",&["premier","mayor","prime minister","judge"],"Premiers lead provincial governments."),
+ (7,"A historian finds two accounts that disagree. What should they do?","compare sources and check evidence",&["compare sources and check evidence","pick the longer one","ignore both","believe the newest"],"Comparing sources and evidence is historical thinking."),
+ (7,"Which ocean is on Canada's west coast?","Pacific Ocean",&["Pacific Ocean","Atlantic Ocean","Arctic Ocean","Indian Ocean"],"The Pacific borders British Columbia."),
+ (8,"What does Confederation mean for Canada?","provinces joined to form one country in 1867",&["provinces joined to form one country in 1867","Canada became a US state","the capital moved to Toronto","railways were invented"],"In 1867 provinces united as the Dominion of Canada."),
+ (9,"Which question shows source analysis?","Who made this, when, and why?",&["Who made this, when, and why?","How long is it?","Is it colourful?","Can I copy it?"],"Asking about origin and purpose analyses a source."),
+ (9,"Which order is chronological?","1867, 1914, 1945, 1982",&["1867, 1914, 1945, 1982","1945, 1867, 1982, 1914","1982, 1945, 1914, 1867","1914, 1982, 1867, 1945"],"Chronological means earliest to latest."),
 ];
 
 /// Generate `count` fresh items for a skill. `words` is (word, level,
@@ -230,13 +330,13 @@ pub fn generate(
                     format!("Type the word: {w}"), vec![], w.to_string(),
                     format!("The word is “{w}”. Look at each letter, then type it."))
             }
-            ("match", "rhyme") => match_item(secret, skill, id, RHYMES, "Match each word with a word that rhymes.", &mut rng),
-            ("match", "opposites") => match_item(secret, skill, id, OPPOSITES, "Match each word with its opposite.", &mut rng),
+            ("match", "rhyme") => match_item_k(secret, skill, id, "match", RHYMES, "Match each word with a word that rhymes.", &mut rng),
+            ("match", "opposites") => match_item_k(secret, skill, id, "match", OPPOSITES, "Match each word with its opposite.", &mut rng),
             ("match", "vocab") => {
                 let pool: Vec<(&str, &str)> = words.iter()
                     .filter(|w| w.2 == "vocab" && !w.3.is_empty())
                     .map(|w| (w.0.as_str(), w.3.as_str())).collect();
-                match_item(secret, skill, id, &pool, "Match each word with what it means.", &mut rng)
+                match_item_k(secret, skill, id, "match", &pool, "Match each word with what it means.", &mut rng)
             }
             (_, "count") => {
                 let max = p["max"].as_i64().unwrap_or(20);
@@ -410,6 +510,379 @@ pub fn generate(
                     format!("One {one}, two ___?"), choices,
                     many.into(), format!("The plural of {one} is {many}."))
             }
+            ("map-pin", _) => {
+                let pool_name = p["pool"].as_str().unwrap_or("all");
+                let tol = p["tolerance"].as_i64().unwrap_or(90);
+                let pool: Vec<_> = PLACES.iter()
+                    .filter(|pl| pool_name == "all" || pl.1 == pool_name).collect();
+                let (name, _, x, y) = pool[rng.gen_range(0..pool.len())];
+                let mut choices = vec![name.to_string()];
+                while choices.len() < 4 {
+                    let c = pool[rng.gen_range(0..pool.len())].0.to_string();
+                    if !choices.contains(&c) { choices.push(c); }
+                }
+                shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "map-pin",
+                    format!("Place a pin on {name}."),
+                    choices,
+                    serde_json::json!({"name": name, "x": x, "y": y}).to_string(),
+                    format!("{name} is marked on the map in the explanation position — find it again next time by its neighbours."));
+                it.token = sign(secret, &Payload {
+                    skill: skill.slug.clone(), kind: "map-pin".into(),
+                    answer: serde_json::json!({"name": name, "x": x, "y": y}).to_string(),
+                    explanation: format!("{name} sits there on the map."),
+                    tolerance: tol,
+                });
+                it
+            }
+            ("map-label", _) => {
+                let set = p["set"].as_str().unwrap_or("provinces");
+                let pairs: Vec<(&str,&str)> = if set == "capitals" {
+                    CAPITAL_REGIONS.to_vec()
+                } else {
+                    REGION_NAMES.iter().map(|r| (*r, *r)).collect()
+                };
+                match_item_k(secret, skill, id, "map-label", &pairs,
+                    if set == "capitals" { "Drag each capital label onto its province or territory." }
+                    else { "Drag each label onto its province or territory." }, &mut rng)
+                    
+            }
+            ("map-colour", _) => {
+                let pairs: Vec<(&str,&str)> = LANDFORMS.iter().map(|r| (*r, *r)).collect();
+                match_item_k(secret, skill, id, "map-colour", &pairs,
+                    "Colour the landform regions: tap a name, then tap its region on the map.", &mut rng)
+            }
+            ("geometry-shape", _) => {
+                // (name, sides, svg points or "circle")
+                let shapes: &[(&str,i64,&str)] = &[
+                    ("triangle",3,"150,30 270,240 30,240"),
+                    ("square",4,"60,40 240,40 240,220 60,220"),
+                    ("rectangle",4,"30,70 270,70 270,200 30,200"),
+                    ("pentagon",5,"150,25 265,110 220,245 80,245 35,110"),
+                    ("hexagon",6,"90,40 210,40 270,140 210,240 90,240 30,140"),
+                    ("circle",0,"circle"),
+                ];
+                let (name, sides, points) = shapes[rng.gen_range(0..shapes.len())];
+                let mode = p["mode"].as_str().unwrap_or("name");
+                let (prompt, answer, mut choices) = if mode == "sides" {
+                    (format!("How many sides does this {name} have?"),
+                     sides.to_string(),
+                     vec![sides.to_string(), (sides+1).to_string(),
+                          (sides+2).to_string(), (sides+3).to_string()])
+                } else if mode == "properties" {
+                    let q: &[(&str,&str,&[&str])] = &[
+                        ("Which shape has 4 equal sides and 4 right angles?","square",&["square","rectangle","triangle","pentagon"]),
+                        ("Which shape has no sides and no corners?","circle",&["circle","square","hexagon","triangle"]),
+                        ("A shape with 6 sides is a…","hexagon",&["hexagon","pentagon","octagon","square"]),
+                        ("Which transformation slides a shape without turning it?","translation",&["translation","rotation","reflection","enlargement"]),
+                        ("Which transformation flips a shape like a mirror?","reflection",&["reflection","translation","rotation","shrinking"]),
+                        ("Which transformation turns a shape around a point?","rotation",&["rotation","reflection","translation","stretching"]),
+                    ];
+                    let (prompt, answer, choices) = q[rng.gen_range(0..q.len())];
+                    (prompt.to_string(), answer.to_string(),
+                     choices.iter().map(|c| c.to_string()).collect())
+                } else {
+                    ("What shape is this?".to_string(), name.to_string(),
+                     shapes.iter().take(4).map(|sh| sh.0.to_string()).collect::<Vec<_>>()
+                        .into_iter().chain([name.to_string()]).collect::<std::collections::HashSet<_>>()
+                        .into_iter().take(4).collect())
+                };
+                if !choices.contains(&answer) { choices[0] = answer.clone(); }
+                shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "choice", prompt, choices,
+                    answer.clone(),
+                    format!("It is a {name} with {sides} sides."));
+                it.figure = serde_json::json!({"shape": name, "points": points}).to_string();
+                it
+            }
+            ("geometry-measure", _) => {
+                let w = rng.gen_range(3..=15); let h = rng.gen_range(2..=12);
+                let ask = p["ask"].as_str().unwrap_or("perimeter");
+                let (prompt, answer, why) = if ask == "area" {
+                    (format!("A rectangle is {w} units wide and {h} units tall. What is its area in square units?"),
+                     w*h, format!("Area = width x height = {w} x {h} = {}.", w*h))
+                } else {
+                    (format!("A rectangle is {w} units wide and {h} units tall. What is its perimeter in units?"),
+                     2*(w+h), format!("Perimeter = 2 x ({w} + {h}) = {}.", 2*(w+h)))
+                };
+                let mut it = item(secret, skill, id, "entry-number", prompt,
+                    vec![], answer.to_string(), why);
+                it.figure = serde_json::json!({"shape":"rectangle",
+                    "points":"40,60 260,60 260,210 40,210",
+                    "label_top": format!("{w}"), "label_side": format!("{h}")}).to_string();
+                it
+            }
+            ("geometry-angle", _) => {
+                let angles = [30i64,45,60,90,120,135,150,180];
+                let a = angles[rng.gen_range(0..angles.len())];
+                let kind = if a < 90 {"acute"} else if a == 90 {"right"}
+                    else if a < 180 {"obtuse"} else {"straight"};
+                let mut choices = vec![a.to_string(), (a+30).to_string(),
+                    (a.saturating_sub(30)).to_string(), (a+45).to_string()];
+                choices.dedup(); shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "choice",
+                    format!("Estimate this angle in degrees. (It is a {kind} angle.)"),
+                    choices, a.to_string(),
+                    format!("The angle is {a} degrees, a {kind} angle."));
+                it.figure = serde_json::json!({"shape":"angle","degrees":a}).to_string();
+                it
+            }
+            ("grid-pin", _) => {
+                let gx = rng.gen_range(0..=10); let gy = rng.gen_range(0..=10);
+                let name = format!("({gx}, {gy})");
+                let mut choices = vec![name.clone()];
+                while choices.len() < 4 {
+                    let c = format!("({}, {})", rng.gen_range(0..=10), rng.gen_range(0..=10));
+                    if !choices.contains(&c) { choices.push(c); }
+                }
+                shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "grid-pin",
+                    format!("Place a pin on {name}. x goes across, y goes up."),
+                    choices,
+                    serde_json::json!({"name": name, "x": gx*100, "y": 700-gy*70}).to_string(),
+                    format!("Count across to x={gx}, then up to y={gy}."));
+                it.token = sign(secret, &Payload {
+                    skill: skill.slug.clone(), kind: "grid-pin".into(),
+                    answer: serde_json::json!({"name": name, "x": gx*100, "y": 700-gy*70}).to_string(),
+                    explanation: format!("({gx}, {gy}): across {gx}, up {gy}."),
+                    tolerance: 60,
+                });
+                it
+            }
+            ("graph-point", _) => {
+                let x = rng.gen_range(-5..=5); let y = rng.gen_range(-5..=5);
+                let answer = format!("({x}, {y})");
+                let mut choices = vec![answer.clone(), format!("({y}, {x})"),
+                    format!("({}, {y})", -x), format!("({x}, {})", -y)];
+                choices.dedup();
+                while choices.len() < 4 { choices.push(format!("({}, {})", rng.gen_range(-5..=5), rng.gen_range(-5..=5))); }
+                shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "choice",
+                    "Read the point on the graph. (x across, y up)".into(), choices,
+                    answer.clone(), format!("The point is {answer}: across {x}, up {y}."));
+                it.figure = serde_json::json!({"shape":"axes-point","x":x,"y":y}).to_string();
+                it
+            }
+            ("graph-line", _) => {
+                let m = [ -2i64,-1,1,2,3][rng.gen_range(0..5)];
+                let b = rng.gen_range(-4..=4);
+                let ask = p["ask"].as_str().unwrap_or("equation");
+                let eq = format!("y = {}x {}", if m==1 {"".into()} else if m==-1 {"-".into()} else {m.to_string()},
+                    if b>=0 {format!("+ {b}")} else {format!("- {}", -b)});
+                let (prompt, answer, mut choices) = match ask {
+                    "slope" => ("What is the slope of this line?".into(), m.to_string(),
+                        vec![m.to_string(), b.to_string(), (-m).to_string(), (m+1).to_string()]),
+                    "intercept" => ("Where does this line cross the y-axis?".into(), b.to_string(),
+                        vec![b.to_string(), m.to_string(), (-b).to_string(), (b+1).to_string()]),
+                    _ => ("Which equation matches this line?".into(), eq.clone(),
+                        vec![eq.clone(), format!("y = {b}x + {m}"),
+                             format!("y = {}x + {b}", -m), format!("y = {m}x - {b}")]),
+                };
+                choices.dedup(); shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "choice", prompt, choices, answer,
+                    format!("Slope m = {m} (rise over run), y-intercept b = {b}: {eq}."));
+                it.figure = serde_json::json!({"shape":"axes-line","m":m,"b":b}).to_string();
+                it
+            }
+            ("algebra-choice", _) | ("algebra-entry", _) => {
+                let mode = p["mode"].as_str().unwrap_or("solve1");
+                let entry = skill.template == "algebra-entry";
+                let (prompt, answer, choices, why) = match mode {
+                    "evaluate" => { let x=rng.gen_range(2..=9); let a=rng.gen_range(2..=6); let c=rng.gen_range(1..=12);
+                        (format!("If x = {x}, what is {a}x + {c}?"), (a*x+c).to_string(),
+                         num_choices(a*x+c,&mut rng), format!("{a}({x}) + {c} = {}.", a*x+c)) }
+                    "poly-evaluate" => { let x=rng.gen_range(2..=6); let a=rng.gen_range(1..=3); let b=rng.gen_range(1..=8);
+                        (format!("Evaluate {a}x\u{00b2} + {b} when x = {x}."), (a*x*x+b).to_string(),
+                         num_choices(a*x*x+b,&mut rng), format!("{a}({x}\u{00b2}) + {b} = {}.", a*x*x+b)) }
+                    "factor" => { let r=rng.gen_range(2..=9); let q=rng.gen_range(2..=9);
+                        (format!("Factor: x\u{00b2} + {}x + {}", r+q, r*q),
+                         format!("(x + {r})(x + {q})"),
+                         vec![format!("(x + {r})(x + {q})"), format!("(x - {r})(x - {q})"),
+                              format!("(x + {})(x + 1)", r*q), format!("(x + {})(x + {})", r+1, q+1)],
+                         format!("Two numbers multiplying to {} and adding to {}: {r} and {q}.", r*q, r+q)) }
+                    "vectors" => { let q: &[(&str,&str,&[&str])] = &[
+                        ("Vector (3, 4) + vector (1, -2) = ?","(4, 2)",&["(4, 2)","(2, 6)","(4, 6)","(3, -8)"]),
+                        ("What is the magnitude of vector (3, 4)?","5",&["5","7","12","25"]),
+                        ("Matrix [[1,2],[3,4]] times vector (1, 0) = ?","(1, 3)",&["(1, 3)","(1, 2)","(3, 4)","(4, 3)"]),
+                        ("Determinant of [[2,0],[0,3]] = ?","6",&["6","5","0","23"])];
+                        let (prompt,answer,choices)=q[rng.gen_range(0..q.len())];
+                        (prompt.into(), answer.into(), choices.iter().map(|c|c.to_string()).collect(),
+                         "Add components; magnitude uses Pythagoras; matrix times vector picks columns.".into()) }
+                    "solve2" => { let x=rng.gen_range(2..=12); let a=rng.gen_range(2..=6); let c=rng.gen_range(1..=15);
+                        (format!("Solve: {a}x + {c} = {}", a*x+c), x.to_string(),
+                         num_choices(x,&mut rng), format!("Subtract {c}: {a}x = {}. Divide by {a}: x = {x}.", a*x)) }
+                    _ => { let x=rng.gen_range(3..=20); let c=rng.gen_range(2..=25);
+                        (format!("Solve: x + {c} = {}", x+c), x.to_string(),
+                         num_choices(x,&mut rng), format!("Undo +{c} by subtracting: x = {x}.")) }
+                };
+                item(secret, skill, id, if entry {"entry-number"} else {"choice"},
+                    prompt, if entry {vec![]} else {choices}, answer, why)
+            }
+            ("trig-choice", _) => {
+                let mode = p["mode"].as_str().unwrap_or("special");
+                let unit = p["unit"].as_str().unwrap_or("degrees");
+                // (degrees, sin, cos, tan)
+                let special: &[(i64,&str,&str,&str)] = &[
+                    (0,"0","1","0"),(30,"1/2","\u{221a}3/2","1/\u{221a}3"),
+                    (45,"\u{221a}2/2","\u{221a}2/2","1"),
+                    (60,"\u{221a}3/2","1/2","\u{221a}3"),
+                    (90,"1","0","undefined"),(180,"0","-1","0")];
+                let (prompt, answer, mut choices, figure) = match mode {
+                    "convert" => {
+                        let pairs: &[(i64,&str)] = &[(30,"\u{03c0}/6"),(45,"\u{03c0}/4"),
+                            (60,"\u{03c0}/3"),(90,"\u{03c0}/2"),(180,"\u{03c0}"),(360,"2\u{03c0}")];
+                        let (deg, rad) = pairs[rng.gen_range(0..pairs.len())];
+                        if unit == "radians" {
+                            (format!("Convert {rad} radians to degrees."), deg.to_string(),
+                             vec![deg.to_string(), (deg/2).to_string(), (deg*2).to_string(), (deg+30).to_string()],
+                             serde_json::json!({"shape":"unit-circle","degrees":deg}))
+                        } else {
+                            (format!("Convert {deg}\u{00b0} to radians."),
+                             format!("{rad} rad"),
+                             vec![format!("{rad} rad"), "\u{03c0}/6 rad".into(), "\u{03c0}/3 rad".into(), "2\u{03c0} rad".into()],
+                             serde_json::json!({"shape":"unit-circle","degrees":deg}))
+                        }
+                    }
+                    "graph" => {
+                        let amp = [2i64,3,4][rng.gen_range(0..3)];
+                        let per = [360i64,180,90][rng.gen_range(0..3)];
+                        let ask_amp = rng.gen_bool(0.5);
+                        if ask_amp {
+                            ("What is the amplitude of this sine graph?".into(), amp.to_string(),
+                             vec![amp.to_string(), per.to_string(), (amp*2).to_string(), "1".into()],
+                             serde_json::json!({"shape":"wave","amplitude":amp,"period":per,"fn":"sin"}))
+                        } else {
+                            ("What is the period of this sine graph (degrees)?".into(), per.to_string(),
+                             vec![per.to_string(), "360".into(), "180".into(), amp.to_string()],
+                             serde_json::json!({"shape":"wave","amplitude":amp,"period":per,"fn":"sin"}))
+                        }
+                    }
+                    "ratio" => {
+                        let q: &[(&str,&str,&[&str])] = &[
+                            ("In a right triangle, sin(angle) = ?","opposite / hypotenuse",
+                             &["opposite / hypotenuse","adjacent / hypotenuse","opposite / adjacent","hypotenuse / opposite"]),
+                            ("In a right triangle, cos(angle) = ?","adjacent / hypotenuse",
+                             &["adjacent / hypotenuse","opposite / hypotenuse","adjacent / opposite","hypotenuse / adjacent"]),
+                            ("In a right triangle, tan(angle) = ?","opposite / adjacent",
+                             &["opposite / adjacent","adjacent / opposite","opposite / hypotenuse","hypotenuse / adjacent"]),
+                            ("Legs 3 and 4: the hypotenuse is?","5",&["5","7","12","25"])];
+                        let (prompt,answer,choices)=q[rng.gen_range(0..q.len())];
+                        (prompt.into(), answer.into(),
+                         choices.iter().map(|c|c.to_string()).collect(),
+                         serde_json::json!({"shape":"triangle","points":"40,230 260,230 260,60"}))
+                    }
+                    _ => {
+                        let (deg, sin, cos, tan) = special[rng.gen_range(0..special.len())];
+                        let (fname, val) = [("sin",sin),("cos",cos),("tan",tan)][rng.gen_range(0..3)];
+                        let angle = if unit == "radians" {
+                            match deg {0=>"0".into(),30=>"\u{03c0}/6".into(),45=>"\u{03c0}/4".into(),
+                                60=>"\u{03c0}/3".into(),90=>"\u{03c0}/2".into(),_=>"\u{03c0}".into()}
+                        } else { format!("{deg}\u{00b0}") };
+                        (format!("What is {fname}({angle})?"), val.to_string(),
+                         vec![val.to_string(), "0".into(), "1".into(), "1/2".into()],
+                         serde_json::json!({"shape":"unit-circle","degrees":deg}))
+                    }
+                };
+                choices.dedup();
+                while choices.len() < 4 { choices.push("undefined".into()); choices.dedup(); }
+                if !choices.contains(&answer) { choices[0] = answer.clone(); }
+                shuffle(&mut choices, &mut rng);
+                let mut it = item(secret, skill, id, "choice", prompt, choices,
+                    answer.clone(), format!("From the unit circle / special triangles: {answer}."));
+                it.figure = figure.to_string();
+                it
+            }
+            ("computing-choice", _) | ("computing-entry", _) => {
+                let mode = p["mode"].as_str().unwrap_or("binary");
+                let entry = skill.template == "computing-entry";
+                let (prompt, answer, choices, why, figure) = match mode {
+                    "hex" => { let n = rng.gen_range(16..=255);
+                        if entry { (format!("Write {n} in hexadecimal (base 16)."),
+                            format!("{n:X}"), vec![],
+                            format!("{n} = {}x16 + {}, so hex {n:X}.", n/16, n%16), String::new()) }
+                        else { (format!("Hexadecimal {n:X} is what in decimal?"),
+                            n.to_string(), num_choices(n, &mut rng),
+                            format!("{n:X} hex = {}x16 + {} = {n}.", n/16, n%16), String::new()) } }
+                    "octal" => { let n = rng.gen_range(8..=63);
+                        // The one octal skill: chmod permissions flavour.
+                        if entry { (format!("chmod flavour: write decimal {n} in octal (base 8)."),
+                            format!("{n:o}"), vec![],
+                            format!("{n} = {}x8 + {}, octal {n:o} — like chmod 755.", n/8, n%8), String::new()) }
+                        else { (format!("Octal {n:o} (think chmod) is what in decimal?"),
+                            n.to_string(), num_choices(n, &mut rng),
+                            format!("{n:o} octal = {}x8 + {} = {n}.", n/8, n%8), String::new()) } }
+                    "digital" => {
+                        let level = p["level"].as_i64().unwrap_or(4);
+                        let bank: &[(i64,&str,&str,&[&str])] = &[
+                            (1,"Which key makes a capital letter?","Shift",&["Shift","Space","Enter","Escape"]),
+                            (1,"What do we call a group of files kept together?","folder",&["folder","window","cursor","screen"]),
+                            (2,"Which is a file?","a saved drawing",&["a saved drawing","the keyboard","the mouse","the monitor"]),
+                            (3,"Someone you don't know asks for your home address online. What do you do?","don't share it; tell a trusted adult",&["don't share it; tell a trusted adult","share it","share only your street","ask them theirs first"]),
+                            (3,"A pattern: red, blue, red, blue, ___","red",&["red","blue","green","yellow"]),
+                            (4,"In coding, a sequence is…","steps in order",&["steps in order","a kind of screen","a password","a file type"]),
+                            (5,"Which password is strongest?","correct-horse-battery-42",&["correct-horse-battery-42","password123","your name","123456"]),
+                            (6,"In a spreadsheet, B3 means…","column B, row 3",&["column B, row 3","row B, column 3","the third sheet","a formula"]),
+                            (6,"A spreadsheet formula starts with…","=",&["=","#","@","$"]),
+                            (7,"A loop in code does what?","repeats steps",&["repeats steps","deletes files","turns off wifi","makes text bold"]),
+                            (8,"Which is safest before clicking a link in a surprise email?","check who sent it and where it goes",&["check who sent it and where it goes","click quickly","forward it to friends","reply with your password"]),
+                            (9,"SUM(A1:A5) in a spreadsheet does what?","adds cells A1 through A5",&["adds cells A1 through A5","sorts A1 to A5","deletes A1 to A5","counts letters"])];
+                        let pool: Vec<_> = bank.iter().filter(|q| q.0 <= level + 1).collect();
+                        let (_, prompt, answer, choices) = pool[rng.gen_range(0..pool.len())];
+                        (prompt.to_string(), answer.to_string(),
+                         choices.iter().map(|c| c.to_string()).collect(),
+                         "Digital literacy: safe, organised, and thinking in steps.".into(),
+                         String::new()) }
+                    "boolean" => {
+                        let a = rng.gen_bool(0.5); let b = rng.gen_bool(0.5);
+                        let (op, val) = [("AND", a&&b),("OR", a||b),("XOR", a^b)][rng.gen_range(0..3)];
+                        let (prompt, val) = if rng.gen_bool(0.25) {
+                            (format!("NOT {} = ?", if a {"true"} else {"false"}), !a)
+                        } else {
+                            (format!("{} {op} {} = ?", if a {"true"} else {"false"},
+                                if b {"true"} else {"false"}), val)
+                        };
+                        (prompt, val.to_string(),
+                         vec!["true".into(), "false".into()],
+                         "AND needs both, OR needs either, XOR needs exactly one, NOT flips.".into(),
+                         String::new()) }
+                    "gates" => {
+                        let gates = ["AND","OR","NOT","XOR","NAND","NOR"];
+                        let g = gates[rng.gen_range(0..gates.len())];
+                        (format!("Which logic gate is this? (inputs left, output right)"),
+                         g.to_string(),
+                         gates.iter().take(4).map(|x| x.to_string()).collect::<Vec<_>>()
+                            .into_iter().chain([g.to_string()])
+                            .collect::<std::collections::HashSet<_>>().into_iter().take(4).collect(),
+                         format!("That symbol is the {g} gate."),
+                         serde_json::json!({"shape":"gate","gate":g}).to_string()) }
+                    _ => { let n = rng.gen_range(2..=63);
+                        if entry { (format!("Write {n} in binary (base 2)."),
+                            format!("{n:b}"), vec![],
+                            format!("Place values 32 16 8 4 2 1: {n} = {n:b} in binary."), String::new()) }
+                        else { (format!("Binary {n:b} is what in decimal?"),
+                            n.to_string(), num_choices(n, &mut rng),
+                            format!("Add the place values where bits are 1: {n:b} = {n}."), String::new()) } }
+                };
+                let mut choices = choices;
+                if !entry && !choices.contains(&answer) { choices[0] = answer.clone(); }
+                shuffle(&mut choices, &mut rng);
+                // entry-number grading is numeric; binary/hex text
+                // answers grade as entry-word (case-insensitive).
+                let kind = if entry { "entry-word" } else { "choice" };
+                let mut it = item(secret, skill, id, kind, prompt,
+                    if entry { vec![] } else { choices }, answer, why);
+                it.figure = figure;
+                it
+            }
+            (_, "social") => {
+                let level = p["level"].as_i64().unwrap_or(4);
+                let pool: Vec<_> = SOCIAL.iter().filter(|q| q.0 <= level + 1).collect();
+                let (_, prompt, answer, choices, why) = pool[rng.gen_range(0..pool.len())];
+                let mut choices: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+                shuffle(&mut choices, &mut rng);
+                item(secret, skill, id, "choice", prompt.to_string(), choices,
+                    answer.to_string(), why.to_string())
+            }
             _ => item(secret, skill, id, "choice", "2 + 2 = ?".into(),
                 num_choices(4, &mut rng), "4".into(), "2 + 2 = 4.".into()),
         };
@@ -418,10 +891,11 @@ pub fn generate(
     out
 }
 
-fn match_item(
+fn match_item_k(
     secret: &str,
     skill: &Skill,
     id: usize,
+    kind: &str,
     pairs: &[(&str, &str)],
     prompt: &str,
     rng: &mut impl Rng,
@@ -441,7 +915,7 @@ fn match_item(
         .map(|p| format!("{} → {}", p.0, p.1))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut it = item(secret, skill, id, "match", prompt.into(), vec![],
+    let mut it = item(secret, skill, id, kind, prompt.into(), vec![],
         serde_json::Value::Object(answer).to_string(),
         format!("The pairs are: {explanation}."));
     it.left = left;
@@ -650,6 +1124,100 @@ pub fn templates() -> Vec<TemplateDef> {
           "Missing word that makes sense.", "language", vec![]),
         t("choice-plural", "choice", "plural", "Plurals (choice)",
           "One cat, two ___?", "language", vec![]),
+        t("geometry-shape", "geometry-shape", "", "Geometry: shapes (SVG choice)",
+          "Drawn shape prompt: name it, count sides, or properties/transformations.",
+          "mathematics", vec![
+            ParamField { key: "mode", label: "Ask", kind: "enum",
+                default: serde_json::json!("name"), min: None, max: None,
+                options: &["name", "sides", "properties"],
+                help: "Name the shape, count its sides, or properties/transformations." }]),
+        t("geometry-measure", "geometry-measure", "", "Geometry: perimeter and area",
+          "Drawn labelled rectangle; type the perimeter or area.",
+          "mathematics", vec![
+            ParamField { key: "ask", label: "Ask", kind: "enum",
+                default: serde_json::json!("perimeter"), min: None, max: None,
+                options: &["perimeter", "area"], help: "Which measure to ask." }]),
+        t("geometry-angle", "geometry-angle", "", "Geometry: angle estimation",
+          "Drawn angle; estimate degrees from choices.",
+          "mathematics", vec![]),
+        t("grid-pin-coordinates", "grid-pin", "", "Coordinate grid pin",
+          "Place a pin on (x, y) on a 10x10 grid; list fallback for keyboard.",
+          "mathematics", vec![]),
+        t("graph-read-point", "graph-point", "", "Graph: read a point",
+          "SVG axes with a plotted point; name its coordinates.",
+          "mathematics", vec![]),
+        t("graph-line-equation", "graph-line", "", "Graph: line y = mx + b",
+          "SVG line; identify equation, slope or intercept.",
+          "mathematics", vec![
+            ParamField { key: "ask", label: "Ask", kind: "enum",
+                default: serde_json::json!("equation"), min: None, max: None,
+                options: &["equation", "slope", "intercept"],
+                help: "What to identify from the graph." }]),
+        t("algebra-choice", "algebra-choice", "", "Algebra (choice)",
+          "Expressions, equations, polynomials, vectors/matrices by mode.",
+          "mathematics", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("solve1"), min: None, max: None,
+                options: &["evaluate", "solve1", "solve2", "poly-evaluate", "factor", "vectors"],
+                help: "Which algebra family to ask." }]),
+        t("algebra-entry", "algebra-entry", "", "Algebra (type the answer)",
+          "Free-entry algebra: evaluate, solve, polynomial values.",
+          "mathematics", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("solve2"), min: None, max: None,
+                options: &["evaluate", "solve1", "solve2", "poly-evaluate"],
+                help: "Numeric-answer algebra modes." }]),
+        t("trig-choice", "trig-choice", "", "Trigonometry: sin cos tan",
+          "Unit circle, special angles, sine graph, triangle ratios, degrees/radians.",
+          "mathematics", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("special"), min: None, max: None,
+                options: &["special", "convert", "graph", "ratio"],
+                help: "Special values, unit conversion, graph, or ratios." },
+            ParamField { key: "unit", label: "Angle unit", kind: "enum",
+                default: serde_json::json!("degrees"), min: None, max: None,
+                options: &["degrees", "radians"],
+                help: "Ask angles in degrees or radians." }]),
+        t("computing-choice", "computing-choice", "", "Computing: binary, hex, boolean, gates (choice)",
+          "Base 2/16 conversion, truth tables, SVG gate identification.",
+          "computer-studies", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("binary"), min: None, max: None,
+                options: &["binary", "hex", "octal", "boolean", "gates", "digital"],
+                help: "Which computing family to ask." },
+            int_field("level", "Digital literacy level", 4, 1, 12,
+                "Question bank level for digital mode.")]),
+        t("computing-entry", "computing-entry", "", "Computing: type the conversion",
+          "Free-entry binary/hex conversion.",
+          "computer-studies", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("binary"), min: None, max: None,
+                options: &["binary", "hex", "octal"],
+                help: "Write the number in this base." }]),
+        t("choice-social", "choice", "social", "Social studies (choice)",
+          "Community, maps, timelines and sources question bank by level.",
+          "social-studies", vec![level()]),
+        t("map-pin-canada", "map-pin", "", "Map pin: Canada",
+          "Place a pin on the named province, capital, city or water; list fallback for keyboard.",
+          "social-studies", vec![
+            ParamField { key: "pool", label: "Place pool", kind: "enum",
+                default: serde_json::json!("all"), min: None, max: None,
+                options: &["all", "provinces", "capitals", "cities", "waters"],
+                help: "Which places can be asked." },
+            int_field("tolerance", "Pin tolerance", 90, 30, 250,
+                "Map units (of 1000) a pin may miss by and still count."),
+          ]),
+        t("map-colour-landforms", "map-colour", "", "Map colour: landform regions",
+          "Tap regions to colour named Canadian landforms; big targets, satisfying fills.",
+          "social-studies", vec![]),
+        t("map-label-canada", "map-label", "", "Map labels: Canada",
+          "Drag province/capital labels onto map regions; tap-label-then-region works too.",
+          "social-studies", vec![
+            ParamField { key: "set", label: "Label set", kind: "enum",
+                default: serde_json::json!("provinces"), min: None, max: None,
+                options: &["provinces", "capitals"],
+                help: "Province/territory names, or capitals onto their region." },
+          ]),
     ]
 }
 
@@ -707,6 +1275,13 @@ pub fn validate_params(activity: &str, params: &serde_json::Value)
                 }
                 out.insert(f.key.into(), serde_json::json!(nums));
             }
+            "enum" => {
+                let v = v.as_str().ok_or_else(|| format!("{} must be text", f.label))?;
+                if !f.options.contains(&v) {
+                    return Err(format!("{} must be one of {}", f.label, f.options.join(", ")));
+                }
+                out.insert(f.key.into(), serde_json::json!(v));
+            }
             _ => return Err(format!("unsupported field kind {}", f.kind)),
         }
     }
@@ -748,11 +1323,15 @@ pub fn preview(secret: &str, skill: &Skill, count: usize,
         if let Some(obj) = v.as_object_mut() {
             obj.remove("token");
             let answer = p.as_ref().map(|p| {
-                if p.kind == "match" {
+                if p.kind == "match" || p.kind == "map-label" || p.kind == "map-colour" {
                     serde_json::from_str::<serde_json::Value>(&p.answer)
                         .map(|m| m.as_object().map(|o| o.iter()
                             .map(|(k, val)| format!("{k} → {}", val.as_str().unwrap_or("")))
                             .collect::<Vec<_>>().join(", ")).unwrap_or_default())
+                        .unwrap_or_else(|_| p.answer.clone())
+                } else if p.kind == "map-pin" || p.kind == "grid-pin" {
+                    serde_json::from_str::<serde_json::Value>(&p.answer)
+                        .map(|m| m["name"].as_str().unwrap_or("").to_string())
                         .unwrap_or_else(|_| p.answer.clone())
                 } else { p.answer.clone() }
             }).unwrap_or_default();
@@ -832,6 +1411,51 @@ mod tests {
                 assert!(!it["prompt"].as_str().unwrap_or("").is_empty(), "{}", def.id);
             }
         }
+    }
+
+    #[test]
+    fn map_pin_tolerance_and_fallback() {
+        let sk = Skill { slug: "m".into(), name: "M".into(),
+            subject: "social-studies".into(), strand: "B".into(), grade: 4,
+            expectation: "".into(), template: "map-pin".into(),
+            template_version: "1.0.0".into(),
+            params: serde_json::json!({"pool": "provinces", "tolerance": 90}),
+            prereqs: vec![] };
+        let items = generate("secret", &sk, 5, &[]);
+        for it in &items {
+            assert_eq!(it.kind, "map-pin");
+            // List fallback: the prompt names the place.
+            let name = it.prompt.replace("Place a pin on ", "").replace('.', "");
+            assert!(grade("secret", &it.token, &name).unwrap().0);
+            assert!(!grade("secret", &it.token, "0,0").unwrap().0
+                || name == "Yukon");
+        }
+        // Distance: exact centre passes, far corner fails (Ontario).
+        let payload = Payload { skill: "m".into(), kind: "map-pin".into(),
+            answer: serde_json::json!({"name":"Ontario","x":530,"y":510}).to_string(),
+            explanation: "".into(), tolerance: 90 };
+        let tok = sign("secret", &payload);
+        assert!(grade("secret", &tok, "560,540").unwrap().0);
+        assert!(!grade("secret", &tok, "100,100").unwrap().0);
+        assert!(grade("secret", &tok, "Ontario").unwrap().0);
+    }
+
+    #[test]
+    fn map_label_per_label_scoring() {
+        let sk = Skill { slug: "m".into(), name: "M".into(),
+            subject: "social-studies".into(), strand: "B".into(), grade: 5,
+            expectation: "".into(), template: "map-label".into(),
+            template_version: "1.0.0".into(),
+            params: serde_json::json!({"set": "provinces"}), prereqs: vec![] };
+        let it = generate("secret", &sk, 1, &[]).pop().unwrap();
+        assert_eq!(it.kind, "map-label");
+        let right: serde_json::Map<String, serde_json::Value> = it.left.iter()
+            .map(|l| (l.clone(), serde_json::Value::String(l.clone()))).collect();
+        let (ok, why, _) = grade("secret", &it.token,
+            &serde_json::Value::Object(right).to_string()).unwrap();
+        assert!(ok && why.contains("4 of 4"), "{why}");
+        let (ok, why, _) = grade("secret", &it.token, "{}").unwrap();
+        assert!(!ok && why.contains("0 of 4"), "{why}");
     }
 
     #[test]
