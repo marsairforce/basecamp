@@ -57,30 +57,57 @@
 	let matchSel = $state<string | null>(null);
 	let matchPairs = $state<Record<string, string>>({});
 	let pinPos = $state<{ x: number; y: number } | null>(null);
-	// Simplified Canada regions (own shapes, no external tiles).
+	// Simplified Canada regions (own hand-drawn shapes, no external
+	// tiles): recognizable outline, Hudson Bay bite, Arctic islands,
+	// Atlantic provinces distinct, PEI visible. Duplicate names are
+	// extra polygons for the same region (islands, Labrador).
 	const MAP_REGIONS: [string, string][] = [
-		['Yukon', '30,110 160,100 150,300 45,330'],
-		['Northwest Territories', '160,100 440,80 440,320 300,350 150,300'],
-		['Nunavut', '440,80 780,60 820,250 640,330 440,320'],
-		['British Columbia', '45,330 150,300 165,400 130,540 55,540'],
-		['Alberta', '150,300 300,350 300,520 165,520 165,400'],
-		['Saskatchewan', '300,350 345,350 345,525 300,520'],
-		['Manitoba', '345,350 440,320 455,525 345,525'],
-		['Ontario', '440,320 640,330 660,470 600,580 500,585 455,525'],
-		['Quebec', '640,330 820,250 850,420 760,540 660,470'],
-		['New Brunswick', '760,540 850,470 845,540 790,560'],
-		['Nova Scotia', '845,540 905,560 880,605 830,575'],
-		['Prince Edward Island', '820,512 855,505 858,525 822,528'],
-		['Newfoundland and Labrador', '850,420 960,360 972,480 900,500 850,470'],
+		['Yukon', '40,201 58,208 82,217 100,240 100,291 90,331 76,355 40,355'],
+		['Northwest Territories', '100,240 117,211 150,198 200,193 252,205 303,221 355,214 390,227 390,355 235,355 175,347 125,323 100,291'],
+		['Nunavut', '390,227 433,206 484,206 527,222 556,251 543,299 518,331 484,358 454,374 441,355 390,355'],
+		['Northwest Territories', '183,169 209,137 248,131 239,163 200,176'],
+		['Northwest Territories', '260,201 320,192 368,179 346,147 286,153 252,179'],
+		['Nunavut', '527,288 560,281 556,254 522,256'],
+		['Nunavut', '595,256 676,246 758,219 778,187 739,147 640,134 560,171 539,219'],
+		['Nunavut', '527,104 572,72 618,41 700,28 778,46 739,78 640,96 556,107'],
+		['Nunavut', '441,179 493,163 510,131 459,123 424,155'],
+		['Nunavut', '338,131 390,115 407,99 355,96 320,110'],
+		['British Columbia', '64,355 235,355 235,435 235,483 260,512 282,532 209,532 198,515 175,496 150,459 133,419 112,374 82,361'],
+		['British Columbia', '165,502 183,512 200,525 207,540 193,544 173,529 162,512'],
+		['Alberta', '235,355 320,355 320,532 282,532 260,512 244,483 235,435'],
+		['Saskatchewan', '320,355 390,355 390,532 320,532'],
+		['Manitoba', '390,355 441,355 454,374 467,411 476,443 459,483 450,532 390,532'],
+		['Ontario', '450,532 459,483 476,443 493,406 518,416 539,432 560,438 589,486 601,532 612,569 634,597 620,616 590,624 595,633 578,642 552,650 557,629 562,604 556,586 538,573 510,549 480,542 450,539'],
+		['Quebec', '589,486 601,435 612,379 606,331 652,318 713,355 732,377 765,443 778,483 758,512 720,527 706,556 688,597 664,600 634,597 618,574 606,524'],
+		['Newfoundland and Labrador', '778,483 765,443 732,377 772,355 817,379 842,427 872,480 878,489 842,483'],
+		['Newfoundland and Labrador', '836,554 872,568 921,556 917,532 884,517 860,504 840,527'],
+		['New Brunswick', '706,556 739,561 765,551 774,569 778,585 758,590 739,598 716,574'],
+		['Prince Edward Island', '770,568 791,566 807,571 803,586 783,587 770,583'],
+		['Nova Scotia', '749,624 768,616 798,606 827,585 814,576 784,585 758,590 752,609'],
+		['Nova Scotia', '814,585 831,580 826,564 809,568 812,578'],
 	];
+	const MAP_LAKES: [string, string][] = [
+		['Superior', '476,561 510,551 538,563 527,571 493,568'],
+		['Huron', '538,576 558,583 564,607 557,629 545,600'],
+		['Erie', '552,651 589,644 596,638 578,651 556,657'],
+		['Ontario', '586,626 623,620 626,631 595,633'],
+		['Winnipeg', '424,507 433,475 429,454 420,483 422,502'],
+		['Great Slave', '260,331 303,326 320,315 294,310 260,318'],
+		['Great Bear', '209,267 244,256 252,262 226,272'],
+	];
+	// Lat/long grid lines in map space (labels for latlong skills).
+	const MAP_GRID_LON: [string, number][] = [['140°W',52],['120°W',235],['100°W',407],['80°W',583],['60°W',830]];
+	const MAP_GRID_LAT: [string, number][] = [['45°N',600],['50°N',515],['55°N',435],['60°N',355],['65°N',275],['70°N',195]];
 	const LANDFORM_REGIONS: [string, string][] = [
-		['Arctic Lowlands', '300,80 780,60 820,200 500,225 300,180'],
-		['Innuitian Mountains', '560,35 830,55 825,165 620,145'],
-		['Cordillera', '30,110 175,100 195,400 145,550 50,540 45,330'],
-		['Prairies', '195,400 350,355 350,525 195,520'],
-		['Canadian Shield', '350,355 640,300 765,420 665,500 500,520 455,525 350,525'],
-		['Great Lakes-St. Lawrence Lowlands', '500,520 665,500 685,560 540,592'],
-		['Appalachians', '665,500 850,420 905,565 760,562'],
+		['Arctic Lowlands', '100,227 320,211 493,203 560,243 543,291 450,259 235,243 117,251'],
+		['Innuitian Mountains', '320,131 450,115 560,104 700,30 778,51 700,94 493,123 364,147'],
+		['Cordillera', '40,203 100,243 125,323 167,355 200,387 235,451 260,515 282,532 209,532 167,483 125,387 76,355 40,355'],
+		['Prairies', '235,435 260,515 282,532 450,532 459,483 390,419 303,387 252,403'],
+		['Canadian Shield', '390,355 441,355 454,374 493,403 535,427 583,483 606,515 583,566 510,549 459,515 441,451 407,403'],
+		['Canadian Shield', '589,486 612,387 676,339 732,377 778,483 752,515 700,540 629,566 606,515'],
+		['Great Lakes-St. Lawrence Lowlands', '552,646 595,629 629,618 664,592 700,566 720,527 676,574 618,600 560,628'],
+		['Appalachians', '700,558 739,552 778,549 830,566 842,583 817,592 778,592 752,618 726,592 700,574'],
+		['Appalachians', '778,483 830,483 866,507 917,540 878,566 836,554 842,515 817,486'],
 	];
 	const MAP_COLOURS = ['#e4572e', '#f2a541', '#7fb069', '#4d96ff', '#9b5de5', '#ef476f', '#06d6a0'];
 	function mapClick(e: MouseEvent) {
@@ -2211,26 +2238,41 @@
 	</svg>
 {/snippet}
 
-{#snippet canadaMap(regions: [string, string][], interactive: boolean)}
+{#snippet canadaMap(regions: [string, string][], interactive: boolean, grid = false, marker: any = null)}
 	<svg class="canada-map" viewBox="0 0 1000 700" role="img"
 		aria-label="Simplified map of Canada"
-		onclick={interactive && item?.kind === 'map-pin' ? mapClick : undefined}>
+		onclick={interactive && (item?.kind === 'map-pin' || item?.kind === 'latlong-pin') ? mapClick : undefined}>
 		{#each regions as [name, points], i}
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<polygon {points} class="map-region" tabindex={interactive ? 0 : -1}
 				role="button" aria-label={name}
-				onkeydown={(e) => { if (interactive && item?.kind !== 'map-pin' && (e.key === 'Enter' || e.key === ' ')) regionTap(name); }}
+				onkeydown={(e) => { if (interactive && item?.kind !== 'map-pin' && item?.kind !== 'latlong-pin' && (e.key === 'Enter' || e.key === ' ')) regionTap(name); }}
 				style={item?.kind === 'map-colour' && Object.values(matchPairs).includes(name)
 					? `fill:${MAP_COLOURS[Object.keys(matchPairs).findIndex((k) => matchPairs[k] === name) % MAP_COLOURS.length]}`
 					: item?.kind === 'map-label' && Object.values(matchPairs).includes(name)
 						? 'fill:var(--accent)' : ''}
-				onclick={interactive && item?.kind !== 'map-pin'
+				onclick={interactive && item?.kind !== 'map-pin' && item?.kind !== 'latlong-pin'
 					? () => regionTap(name) : undefined}>
 				<title>{name}</title>
 			</polygon>
 		{/each}
-		<ellipse cx="620" cy="120" rx="90" ry="34" class="map-region" />
-		<ellipse cx="760" cy="105" rx="70" ry="28" class="map-region" />
+		{#each MAP_LAKES as [name, points]}
+			<polygon {points} class="map-lake" pointer-events="none"><title>Lake {name}</title></polygon>
+		{/each}
+		{#if grid}
+			{#each MAP_GRID_LON as [label, x]}
+				<line x1={x} y1="0" x2={x} y2="700" class="map-grid-line" pointer-events="none" />
+				<text x={x + 4} y="694" class="map-grid-label" pointer-events="none">{label}</text>
+			{/each}
+			{#each MAP_GRID_LAT as [label, y]}
+				<line x1="0" y1={y} x2="1000" y2={y} class="map-grid-line" pointer-events="none" />
+				<text x="6" y={y - 5} class="map-grid-label" pointer-events="none">{label}</text>
+			{/each}
+		{/if}
+		{#if marker}
+			<circle cx={marker.x} cy={marker.y} r="14" class="map-pin-dot" pointer-events="none" />
+			<text x={marker.x} y={marker.y - 22} text-anchor="middle" font-size="34" pointer-events="none">📍</text>
+		{/if}
 		{#if pinPos && interactive}
 			<circle cx={pinPos.x} cy={pinPos.y} r="16" class="map-pin-dot" />
 			<text x={pinPos.x} y={pinPos.y - 24} text-anchor="middle" font-size="34">📍</text>
@@ -2267,8 +2309,8 @@
 								step={it.line_step} disabled />
 							<div class="row" style="justify-content:space-between">
 								<span>{it.line_min}</span><span>{it.line_max}</span></div>
-						{:else if it.kind === 'map-pin' || it.kind === 'map-label' || it.kind === 'map-colour'}
-							{@render canadaMap(it.kind === 'map-colour' ? LANDFORM_REGIONS : MAP_REGIONS, false)}
+						{:else if it.kind === 'map-pin' || it.kind === 'map-label' || it.kind === 'map-colour' || it.kind === 'latlong-pin' || it.kind === 'latlong-read'}
+							{@render canadaMap(it.kind === 'map-colour' ? LANDFORM_REGIONS : MAP_REGIONS, false, it.kind.startsWith('latlong'), it.kind === 'latlong-read' ? typingFigure(it) : null)}
 							{#if it.left?.length}<p class="muted">Labels: {it.left.join(' · ')}</p>{/if}
 						{:else if it.kind === 'match'}
 							<div class="match">
@@ -2571,6 +2613,45 @@
 						onclick={() => typeKey(' ')}>space</button></div>
 				</div>
 			{/if}
+		{:else if item.kind === 'compass'}
+			<svg class="figure" viewBox="0 0 300 270" role="img" aria-label="Compass rose">
+				<circle cx="150" cy="135" r="105" class="fig-shape" />
+				<polygon points="150,35 162,135 150,120 138,135" class="map-pin-dot" />
+				<polygon points="150,235 162,135 138,135" class="fig-shape" />
+				<polygon points="250,135 150,147 165,135 150,123" class="fig-shape" />
+				<polygon points="50,135 150,147 150,123" class="fig-shape" />
+				<text x="150" y="28" text-anchor="middle" class="fig-label">N</text>
+				<text x="150" y="262" text-anchor="middle" class="fig-label">S</text>
+				<text x="268" y="141" text-anchor="middle" class="fig-label">E</text>
+				<text x="32" y="141" text-anchor="middle" class="fig-label">W</text>
+				<text x="228" y="62" text-anchor="middle" class="fig-label">NE</text>
+				<text x="228" y="222" text-anchor="middle" class="fig-label">SE</text>
+				<text x="72" y="222" text-anchor="middle" class="fig-label">SW</text>
+				<text x="72" y="62" text-anchor="middle" class="fig-label">NW</text>
+			</svg>
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done} onclick={() => submit(c)}>{c}</button>
+				{/each}
+			</div>
+		{:else if item.kind === 'latlong-read'}
+			<p class="muted">Use the latitude (side) and longitude (bottom) grid lines. Canada is north and west.</p>
+			{@render canadaMap(MAP_REGIONS, false, true, typingFigure(item))}
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done} onclick={() => submit(c)}>{c}</button>
+				{/each}
+			</div>
+		{:else if item.kind === 'latlong-pin'}
+			<p class="muted">Find the latitude line, then the longitude line — pin where they cross. Or pick from the list.</p>
+			{@render canadaMap(MAP_REGIONS, true, true)}
+			<div class="choices">
+				{#each item.choices as c}
+					<button class="big" disabled={!!feedback?.done} onclick={() => submit(c)}>{c}</button>
+				{/each}
+			</div>
+			<button class="primary big" disabled={!pinPos || !!feedback?.done}
+				onclick={() => pinPos && submit(`${pinPos.x},${pinPos.y}`)}>Place pin there 📍</button>
 		{:else if item.kind === 'map-pin'}
 			<p class="muted">Tap the map to drop your pin, or pick from the list (keyboard friendly).</p>
 			{@render canadaMap(MAP_REGIONS, true)}
@@ -4790,6 +4871,9 @@
 	.canada-map { width: 100%; height: auto; background: #10222e; border-radius: 12px; margin-bottom: 1rem; cursor: pointer; }
 	.map-region { fill: #2a4a3a; stroke: #9fd8b4; stroke-width: 3; transition: fill .25s; }
 	.map-region:hover { fill: #3a6a4f; }
+	.map-lake { fill: #10222e; stroke: #5aa0be; stroke-width: 2; }
+	.map-grid-line { stroke: #7fb6d9; stroke-width: 1.5; stroke-dasharray: 7 6; opacity: .65; }
+	.map-grid-label { fill: #bfe3f5; font-size: 19px; font-weight: 600; }
 	.map-pin-dot { fill: var(--accent); stroke: #fff; stroke-width: 3; }
 	.match { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-bottom: 1rem; }
 	.sort-cols { display: grid; gap: 0.8rem; margin-bottom: 1rem; }

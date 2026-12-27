@@ -75,7 +75,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
     let p = verify(secret, token)?;
     let resp = response.trim();
     let correct = match p.kind.as_str() {
-        "entry-number" | "choice" | "email-safety" | "email-action" => {
+        "entry-number" | "choice" | "email-safety" | "email-action" | "compass" | "latlong-read" => {
             // Numeric answers compare as numbers ("07" == "7");
             // word choices compare case-insensitively.
             match (resp.parse::<i64>(), p.answer.parse::<i64>()) {
@@ -104,7 +104,7 @@ pub fn grade(secret: &str, token: &str, response: &str) -> Option<(bool, String,
             let got: serde_json::Value = serde_json::from_str(resp).unwrap_or_default();
             want == got
         }
-        "map-pin" | "grid-pin" => {
+        "map-pin" | "grid-pin" | "latlong-pin" => {
             // Answer JSON {name,x,y}; response is either "x,y" in
             // 0..1000 map space (distance within tolerance) or the
             // place name from the keyboard/list fallback.
@@ -328,26 +328,42 @@ const PLURALS: &[(&str, &str)] = &[
 // Canada places in 1000x700 simplified-map space (own shapes in
 // the web UI, no external tiles). (name, pool, x, y)
 pub const PLACES: &[(&str, &str, i64, i64)] = &[
-    ("British Columbia","provinces",95,430),("Alberta","provinces",195,430),
-    ("Saskatchewan","provinces",280,445),("Manitoba","provinces",365,445),
-    ("Ontario","provinces",530,510),("Quebec","provinces",690,450),
-    ("New Brunswick","provinces",805,495),("Nova Scotia","provinces",855,540),
-    ("Prince Edward Island","provinces",838,505),
-    ("Newfoundland and Labrador","provinces",905,420),
-    ("Yukon","provinces",85,195),("Northwest Territories","provinces",285,205),
-    ("Nunavut","provinces",560,185),
-    ("Victoria","capitals",80,505),("Edmonton","capitals",190,395),
-    ("Regina","capitals",280,475),("Winnipeg","capitals",365,475),
-    ("Toronto","capitals",550,555),("Ottawa","capitals",605,530),
-    ("Quebec City","capitals",700,480),("Fredericton","capitals",802,500),
-    ("Halifax","capitals",858,548),("Charlottetown","capitals",840,508),
-    ("St. John's","capitals",918,460),("Whitehorse","capitals",75,220),
-    ("Yellowknife","capitals",235,265),("Iqaluit","capitals",725,255),
-    ("Vancouver","cities",85,480),("Calgary","cities",185,455),
-    ("Montreal","cities",660,515),("Churchill","cities",400,330),
-    ("Pacific Ocean","waters",35,380),("Atlantic Ocean","waters",935,570),
-    ("Arctic Ocean","waters",450,55),("Hudson Bay","waters",475,330),
-    ("Great Lakes","waters",520,560),
+    ("British Columbia","provinces",183,451),
+    ("Alberta","provinces",282,435),
+    ("Saskatchewan","provinces",355,475),
+    ("Manitoba","provinces",424,435),
+    ("Ontario","provinces",527,515),
+    ("Quebec","provinces",676,467),
+    ("New Brunswick","provinces",752,573),
+    ("Nova Scotia","provinces",791,597),
+    ("Prince Edward Island","provinces",788,577),
+    ("Newfoundland and Labrador","provinces",866,459),
+    ("Yukon","provinces",70,299),
+    ("Northwest Territories","provinces",252,283),
+    ("Nunavut","provinces",476,259),
+    ("Victoria","capitals",205,542),
+    ("Edmonton","capitals",290,459),
+    ("Regina","capitals",367,509),
+    ("Winnipeg","capitals",432,517),
+    ("Toronto","capitals",590,624),
+    ("Ottawa","capitals",632,593),
+    ("Quebec City","capitals",686,569),
+    ("Fredericton","capitals",744,585),
+    ("Halifax","capitals",783,607),
+    ("Charlottetown","capitals",790,579),
+    ("St. John's","capitals",921,556),
+    ("Whitehorse","capitals",108,344),
+    ("Yellowknife","capitals",283,315),
+    ("Iqaluit","capitals",720,296),
+    ("Vancouver","cities",208,527),
+    ("Calgary","cities",285,499),
+    ("Montreal","cities",657,592),
+    ("Churchill","cities",457,374),
+    ("Pacific Ocean","waters",125,515),
+    ("Atlantic Ocean","waters",890,609),
+    ("Arctic Ocean","waters",192,155),
+    ("Hudson Bay","waters",527,355),
+    ("Great Lakes","waters",543,586),
 ];
 // (label, region) for map-label: capitals onto their province.
 pub const CAPITAL_REGIONS: &[(&str, &str)] = &[
@@ -366,6 +382,36 @@ pub const REGION_NAMES: &[&str] = &["British Columbia","Alberta",
     "Saskatchewan","Manitoba","Ontario","Quebec","New Brunswick",
     "Nova Scotia","Prince Edward Island","Newfoundland and Labrador",
     "Yukon","Northwest Territories","Nunavut"];
+/// Approximate real coordinates for lat/long skills:
+/// (name, latitude °N, longitude °W). Map x/y come from PLACES.
+pub const LATLON_PLACES: &[(&str, i64, i64)] = &[
+    ("Victoria",48,123),("Vancouver",49,123),("Edmonton",54,114),
+    ("Calgary",51,114),("Regina",50,105),("Winnipeg",50,97),
+    ("Toronto",44,79),("Ottawa",45,76),("Montreal",46,74),
+    ("Quebec City",47,71),("Fredericton",46,67),("Halifax",45,64),
+    ("Charlottetown",46,63),("St. John's",48,53),
+    ("Whitehorse",61,135),("Yellowknife",63,114),("Iqaluit",64,69),
+    ("Churchill",59,94),
+];
+/// Hemisphere / equator / prime-meridian bank:
+/// (prompt, answer, choices, why)
+pub const HEMISPHERE_QS: &[(&str,&str,&[&str],&str)] = &[
+ ("Canada is in which hemisphere (north or south of the equator)?","Northern Hemisphere",&["Northern Hemisphere","Southern Hemisphere","Eastern Hemisphere","Western Hemisphere"],"Canada is north of the equator, so Northern Hemisphere."),
+ ("The equator is a line of…","latitude (0°) — it splits Earth north/south",&["latitude (0°) — it splits Earth north/south","longitude (0°) — it splits Earth east/west","the Arctic Circle","the Tropic of Cancer"],"The equator is 0° latitude."),
+ ("The prime meridian is a line of…","longitude (0°) — it splits Earth east/west",&["longitude (0°) — it splits Earth east/west","latitude (0°) — it splits Earth north/south","the equator","the date line"],"The prime meridian through Greenwich is 0° longitude."),
+ ("Canada's longitude is measured…","west of the prime meridian (W)",&["west of the prime meridian (W)","east of the prime meridian (E)","south of the equator (S)","from the North Pole"],"Canada is west of Greenwich, so longitudes are °W."),
+ ("A place at 45°N, 75°W is roughly…","Ottawa, Ontario",&["Ottawa, Ontario","Vancouver, BC","Iqaluit, Nunavut","Halifax, Nova Scotia"],"Ottawa sits near 45°N, 76°W."),
+ ("Latitude lines run…","east-west, measuring north/south",&["east-west, measuring north/south","north-south, measuring east/west","in circles around the poles only","only on globes, not maps"],"Latitude lines circle Earth east-west; the number tells how far north or south."),
+ ("Longitude lines run…","north-south, measuring east/west",&["north-south, measuring east/west","east-west, measuring north/south","parallel to the equator","only in the Southern Hemisphere"],"Longitude lines run pole to pole; the number tells how far east or west."),
+ ("Which is farther north?","60°N",&["60°N","45°N","30°N","0° (equator)"],"Bigger latitude number (in °N) means farther north."),
+];
+/// 8-wind compass name for a map-space delta (y grows downward).
+pub fn compass_name(dx: i64, dy: i64) -> &'static str {
+    let ang = (dx as f64).atan2(-(dy as f64)).to_degrees(); // 0=N, 90=E
+    let idx = ((ang + 360.0 + 22.5) / 45.0) as usize % 8;
+    ["north","northeast","east","southeast","south","southwest","west","northwest"][idx]
+}
+
 // Social studies choice bank: (grade, prompt, answer, choices, why)
 const SOCIAL: &[(i64,&str,&str,&[&str],&str)] = &[
  (1,"Who helps keep our community safe from fires?","firefighter",&["firefighter","baker","pilot","farmer"],"Firefighters respond to fires and emergencies."),
@@ -1219,6 +1265,93 @@ pub fn generate(
                     format!("One {one}, two ___?"), choices,
                     many.into(), format!("The plural of {one} is {many}."))
             }
+            ("compass", _) => {
+                // Compass directions between real places, plus
+                // hemisphere/equator/prime-meridian questions.
+                let mode = p["mode"].as_str().unwrap_or("cardinal");
+                if mode == "hemisphere" {
+                    let q = HEMISPHERE_QS[rng.gen_range(0..HEMISPHERE_QS.len())];
+                    let mut choices: Vec<String> = q.2.iter().map(|c| c.to_string()).collect();
+                    shuffle(&mut choices, &mut rng);
+                    item(secret, skill, id, "compass", q.0.into(), choices,
+                        q.1.into(), q.3.into())
+                } else {
+                    // Two distinct capitals/cities far enough apart
+                    // that the direction is unambiguous.
+                    let pool: Vec<_> = PLACES.iter()
+                        .filter(|pl| pl.1 == "capitals" || pl.1 == "cities").collect();
+                    let (mut a, mut b) = (pool[0], pool[1]);
+                    for _ in 0..40 {
+                        a = pool[rng.gen_range(0..pool.len())];
+                        b = pool[rng.gen_range(0..pool.len())];
+                        let dx = b.2 - a.2; let dy = b.3 - a.3;
+                        if dx * dx + dy * dy > 150 * 150 { break; }
+                    }
+                    let dir = compass_name(b.2 - a.2, b.3 - a.3);
+                    let all = ["north","northeast","east","southeast",
+                               "south","southwest","west","northwest"];
+                    let mut choices: Vec<String> = if mode == "cardinal" {
+                        vec!["north".into(),"east".into(),"south".into(),"west".into()]
+                    } else { all.iter().map(|c| c.to_string()).collect() };
+                    // Cardinal mode: answer is the nearest cardinal.
+                    let answer = if mode == "cardinal" {
+                        let dx = b.2 - a.2; let dy = b.3 - a.3;
+                        if dx.abs() >= dy.abs() { if dx > 0 { "east" } else { "west" } }
+                        else if dy < 0 { "north" } else { "south" }
+                    } else { dir };
+                    shuffle(&mut choices, &mut rng);
+                    item(secret, skill, id, "compass",
+                        format!("🧭 From {}, which direction is {}?", a.0, b.0),
+                        choices, answer.into(),
+                        format!("{} is {} of {} — north is up on the map, east is right, and NE/SE/SW/NW are the in-between directions.", b.0, dir, a.0))
+                }
+            }
+            ("latlong", _) => {
+                // Read coordinates off the Canada grid, or pin a
+                // given lat/long. Approximate is the point.
+                let mode = p["mode"].as_str().unwrap_or("read");
+                let (name, lat, lon) = LATLON_PLACES[rng.gen_range(0..LATLON_PLACES.len())];
+                let place = PLACES.iter().find(|pl| pl.0 == name).unwrap();
+                let coord = format!("{lat}°N, {lon}°W");
+                if mode == "pin" {
+                    let tol = p["tolerance"].as_i64().unwrap_or(110);
+                    let mut choices = vec![coord.clone()];
+                    while choices.len() < 4 {
+                        let c = format!("{}°N, {}°W",
+                            (lat + rng.gen_range(-15..=15)).clamp(42, 70),
+                            (lon + rng.gen_range(-25..=25)).clamp(53, 140));
+                        if !choices.contains(&c) { choices.push(c); }
+                    }
+                    shuffle(&mut choices, &mut rng);
+                    let mut it = item(secret, skill, id, "latlong-pin",
+                        format!("Place a pin at {coord}. (That is near {name} — but use the grid lines!)"),
+                        choices,
+                        serde_json::json!({"name": coord, "x": place.2, "y": place.3}).to_string(),
+                        format!("{coord} is near {name}: latitude {lat}°N across, longitude {lon}°W down."));
+                    it.token = sign(secret, &Payload {
+                        skill: skill.slug.clone(), kind: "latlong-pin".into(),
+                        answer: serde_json::json!({"name": coord, "x": place.2, "y": place.3}).to_string(),
+                        explanation: format!("{coord} is near {name}."),
+                        tolerance: tol,
+                    });
+                    it
+                } else {
+                    let mut choices = vec![coord.clone()];
+                    while choices.len() < 4 {
+                        let c = format!("{}°N, {}°W",
+                            (lat + rng.gen_range(-12..=12)).clamp(42, 70),
+                            (lon + rng.gen_range(-20..=20)).clamp(53, 140));
+                        if !choices.contains(&c) { choices.push(c); }
+                    }
+                    shuffle(&mut choices, &mut rng);
+                    let mut it = item(secret, skill, id, "latlong-read",
+                        format!("📍 The pin is near {name}. What are its coordinates (about)?"),
+                        choices, coord.clone(),
+                        format!("{name} is about {coord}. Latitude first (north), then longitude (west)."));
+                    it.figure = serde_json::json!({"shape":"latlong","x":place.2,"y":place.3}).to_string();
+                    it
+                }
+            }
             ("map-pin", _) => {
                 let pool_name = p["pool"].as_str().unwrap_or("all");
                 let tol = p["tolerance"].as_i64().unwrap_or(90);
@@ -1992,6 +2125,24 @@ pub fn templates() -> Vec<TemplateDef> {
             int_field("level", "Level", 1, 1, 4,
                 "1 obvious (grade 3), 2 everyday (grade 5), 3 tricky (grade 7), 4 subtle (grade 9-12). Higher levels include easier mail too."),
           ]),
+        t("compass-directions", "compass", "", "Compass directions NSEW + intercardinal",
+          "Which direction is one Canadian city from another? Cardinal, intercardinal (NE/SE/SW/NW), or hemisphere/equator/prime-meridian questions.",
+          "social-studies", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("cardinal"), min: None, max: None,
+                options: &["cardinal", "intercardinal", "hemisphere"],
+                help: "N/E/S/W only, all 8 winds, or hemisphere questions." },
+          ]),
+        t("latlong-canada", "latlong", "", "Latitude & longitude on the Canada map",
+          "Read coordinates off the lat/long grid, or place a pin at a given lat/long. Approximate by design.",
+          "social-studies", vec![
+            ParamField { key: "mode", label: "Mode", kind: "enum",
+                default: serde_json::json!("read"), min: None, max: None,
+                options: &["read", "pin"],
+                help: "Read the pin's coordinates, or pin the given coordinates." },
+            int_field("tolerance", "Pin tolerance", 110, 40, 250,
+                "Map units (of 1000) a pin may miss by and still count."),
+          ]),
         t("map-pin-canada", "map-pin", "", "Map pin: Canada",
           "Place a pin on the named province, capital, city or water; list fallback for keyboard.",
           "social-studies", vec![
@@ -2127,7 +2278,7 @@ pub fn preview(secret: &str, skill: &Skill, count: usize,
                             .map(|(k, val)| format!("{k} → {}", val.as_str().unwrap_or("")))
                             .collect::<Vec<_>>().join(", ")).unwrap_or_default())
                         .unwrap_or_else(|_| p.answer.clone())
-                } else if p.kind == "map-pin" || p.kind == "grid-pin" {
+                } else if p.kind == "map-pin" || p.kind == "grid-pin" || p.kind == "latlong-pin" {
                     serde_json::from_str::<serde_json::Value>(&p.answer)
                         .map(|m| m["name"].as_str().unwrap_or("").to_string())
                         .unwrap_or_else(|_| p.answer.clone())
@@ -2277,6 +2428,66 @@ mod tests {
         assert!(grade("secret", &tok, "560,540").unwrap().0);
         assert!(!grade("secret", &tok, "100,100").unwrap().0);
         assert!(grade("secret", &tok, "Ontario").unwrap().0);
+    }
+
+
+    #[test]
+    fn compass_and_latlong() {
+        // 8-wind buckets (map y grows downward: dy<0 is north).
+        assert_eq!(compass_name(0, -10), "north");
+        assert_eq!(compass_name(10, -10), "northeast");
+        assert_eq!(compass_name(10, 0), "east");
+        assert_eq!(compass_name(10, 10), "southeast");
+        assert_eq!(compass_name(0, 10), "south");
+        assert_eq!(compass_name(-10, 10), "southwest");
+        assert_eq!(compass_name(-10, 0), "west");
+        assert_eq!(compass_name(-10, -10), "northwest");
+        let mk = |tpl: &str, params: serde_json::Value| Skill {
+            slug: "g".into(), name: "G".into(), subject: "social-studies".into(),
+            strand: "B".into(), grade: 6, expectation: "".into(),
+            template: tpl.into(), template_version: "1.0.0".into(),
+            params, prereqs: vec![] };
+        for mode in ["cardinal", "intercardinal", "hemisphere"] {
+            let sk = mk("compass", serde_json::json!({"mode": mode}));
+            for it in generate("secret", &sk, 5, &[]) {
+                assert_eq!(it.kind, "compass");
+                assert!(it.choices.len() >= 4, "{mode}");
+                // Exactly one choice grades correct.
+                let right = it.choices.iter()
+                    .filter(|c| grade("secret", &it.token, c).unwrap().0).count();
+                assert_eq!(right, 1, "{mode}: {}", it.prompt);
+            }
+            assert!(validate_params("compass",
+                &serde_json::json!({"mode": mode})).is_ok());
+        }
+        // Lat/long read: figure marker + one right coordinate.
+        let sk = mk("latlong", serde_json::json!({"mode": "read"}));
+        for it in generate("secret", &sk, 5, &[]) {
+            assert_eq!(it.kind, "latlong-read");
+            let fig: serde_json::Value = serde_json::from_str(&it.figure).unwrap();
+            assert!(fig["x"].as_i64().unwrap() > 0);
+            let right = it.choices.iter()
+                .filter(|c| grade("secret", &it.token, c).unwrap().0).count();
+            assert_eq!(right, 1, "{}", it.prompt);
+        }
+        // Lat/long pin: coordinate list fallback + distance.
+        let sk = mk("latlong", serde_json::json!({"mode": "pin", "tolerance": 110}));
+        for it in generate("secret", &sk, 5, &[]) {
+            assert_eq!(it.kind, "latlong-pin");
+            let right = it.choices.iter()
+                .filter(|c| grade("secret", &it.token, c).unwrap().0).count();
+            assert_eq!(right, 1, "{}", it.prompt);
+            assert!(!grade("secret", &it.token, "0,0").unwrap().0);
+        }
+        assert!(validate_params("latlong",
+            &serde_json::json!({"mode": "pin"})).is_ok());
+        // Charlottetown pin sits inside the PEI polygon's bbox and
+        // every place is on the 1000x700 map.
+        for (name, _, x, y) in PLACES {
+            assert!((0..=1000).contains(x) && (0..=700).contains(y), "{name}");
+        }
+        let ch = PLACES.iter().find(|p| p.0 == "Charlottetown").unwrap();
+        assert!((770..=807).contains(&ch.2) && (566..=587).contains(&ch.3));
     }
 
     #[test]
