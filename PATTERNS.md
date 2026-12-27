@@ -360,3 +360,15 @@ vBulletin-style forum (not PHP). Both absorbed into Basecamp as
   credit, badge, ledger/recommendation linkage. A normal set
   is a jar filled in one sitting and consumes any open jar.
   Coins only on jar completion, never per question.
+- Completed hikes are tracked (`backpack_sessions` + migration
+  018): date, weighted trail minutes vs goal, questions
+  answered/correct, skills touched, jars completed, goal
+  reached. Student hike log on home; parent/teacher hike log in
+  the ledger/report-card area; totals + 14-day trail-minutes
+  chart. Hike streak = consecutive hike days with one forgiven
+  rest day (same gentle rule as plan streak), current + best.
+- Streak milestones 5/10/15/30 days (migration 019): badge +
+  caper bonus 25/50/75/150, once per milestone per streak run
+  (run = its first hike day) so repeats cannot farm; a new run
+  after a break can earn again. Parent notified; celebration on
+  the end-of-hike summary.

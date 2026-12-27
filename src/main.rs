@@ -1318,6 +1318,7 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         "solid_count": mastery.values().filter(|m| *m == "solid").count(),
         "backpack_jars": backpack::jars_payload(&st, student_id).await,
         "arena_runs": arena_runs(&st.pool, student_id).await,
+        "hikes": backpack::history_payload(&st, student_id).await,
         "best_wpm": best_wpms.iter().map(|(skill, wpm)|
             (skill.clone(), serde_json::json!(wpm)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
