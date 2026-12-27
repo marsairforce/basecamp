@@ -64,6 +64,7 @@
 		position: absolute;
 		opacity: 0;
 		inset: 0;
+		width: auto; height: auto; min-height: 0;
 		margin: 0;
 		cursor: pointer;
 	}

@@ -232,6 +232,27 @@
 		packSkills = packSkills.includes(slug)
 			? packSkills.filter((x) => x !== slug) : [...packSkills, slug];
 	}
+	// Pack options: frontier skills in the parent's subjects, plus
+	// anything already packed for you (open jars / assigned / plan)
+	// even if the frontier filter would hide it — a packed card must
+	// always be visible so it can be tapped back out.
+	function packOptions() {
+		const subjects = home?.backpack?.subjects ?? [];
+		return (home?.pick_anything ?? []).filter((sk: any) =>
+			packSkills.includes(sk.slug)
+			|| (sk.appropriate && subjects.includes(sk.subject)));
+	}
+	function packJar(slug: string) {
+		return (home?.backpack?.jars ?? []).find((j: any) => j.skill === slug);
+	}
+	function packReason(slug: string) {
+		if (packJar(slug)) return '🫙 open jar';
+		if ((home?.recommended ?? []).some((r: any) => r.skill.slug === slug))
+			return '⭐ assigned';
+		if ((home?.plan ?? []).some((pl: any) => pl.skill.slug === slug))
+			return '🗓️ today’s plan';
+		return '';
+	}
 	async function startBackpack(skills?: string[]) {
 		await guard(async () => {
 			const data = await post('/api/student/backpack/start', {
@@ -2098,7 +2119,7 @@
 				{#each [1,2,3,4,5,6,7,8,9,10,11,12] as g}<option value={g}>{g}</option>{/each}
 			</select>
 		</label>
-		<label><input type="checkbox" bind:checked={assignShowAll} style="width:auto" />
+		<label><input type="checkbox" bind:checked={assignShowAll} />
 			Show all levels (backfill)</label>
 	</div>
 	<div class="row">
@@ -2546,7 +2567,7 @@
 		<div class="row" style="justify-content:space-between;align-items:center">
 			<h3>Preview a set</h3>
 			<div class="row">
-				<label><input type="checkbox" bind:checked={previewShowAnswers} style="width:auto" />
+				<label><input type="checkbox" bind:checked={previewShowAnswers} />
 					Show answers</label>
 				<button onclick={() => loadPreview(kind, id)}>↻ Regenerate</button>
 			</div>
@@ -2849,7 +2870,7 @@
 				For a full typing course, try
 				<a href="https://www.edclub.com/library/typing-jungle" target="_blank" rel="noopener">Typing Jungle</a>.</p>
 			<div class="row">
-				<label><input type="checkbox" bind:checked={showKeyboard} style="width:auto" /> keyboard hint</label>
+				<label><input type="checkbox" bind:checked={showKeyboard} /> keyboard hint</label>
 				<button onclick={toggleTypewriter} aria-pressed={typewriterSound}>
 					{typewriterSound ? '🔊 Typewriter sound on' : '🔇 Typewriter sound off'}</button>
 				{#if typeStart}<span class="chip">{typeErrors} wrong key{typeErrors === 1 ? '' : 's'}</span>{/if}
@@ -3133,15 +3154,33 @@
 			</div>
 		{/if}
 		<h3>Pack your backpack</h3>
-		<div class="row">
-			{#each (home.pick_anything ?? []).filter((s: any) => s.appropriate && (home.backpack.subjects ?? []).includes(s.subject)) as s}
-				<label class="chip" class:solid={packSkills.includes(s.slug)}>
-					<input type="checkbox" checked={packSkills.includes(s.slug)}
-						onchange={() => togglePack(s.slug)} style="width:auto" />
-					{s.name}
-				</label>
+		<p class="muted">🎒 Packed for you — open jars, assigned sets, and
+			today’s plan start in the backpack. Tap a card to take it
+			out or put it back in. {packSkills.length} packed.</p>
+		<div class="pack-grid">
+			{#each packOptions() as s}
+				{@const jar = packJar(s.slug)}
+				{@const reason = packReason(s.slug)}
+				<button type="button" class="pack-card"
+					class:packed={packSkills.includes(s.slug)}
+					aria-pressed={packSkills.includes(s.slug)}
+					aria-label="{s.name} — {packSkills.includes(s.slug) ? 'packed, tap to remove' : 'not packed, tap to add'}"
+					onclick={() => togglePack(s.slug)}>
+					<span class="pack-check" aria-hidden="true">{packSkills.includes(s.slug) ? '✓' : ''}</span>
+					<span class="pack-name">{s.name}</span>
+					<span class="pack-meta">{subjectLabel(s.subject)}</span>
+					{#if jar}
+						<span class="pack-jar">🫙 jar {jar.answered}/{jar.target}{#if jar.almost} · <strong>{jar.to_go} to go!</strong>{/if}</span>
+						<span class="pack-jarbar"><span style="width:{Math.round((jar.answered / jar.target) * 100)}%"></span></span>
+					{:else if reason}
+						<span class="pack-jar">{reason}</span>
+					{/if}
+				</button>
 			{/each}
 		</div>
+		{#if !packSkills.length}
+			<p class="muted">Your backpack is empty — tap a card to pack a set.</p>
+		{/if}
 		<div class="row">
 			<label>Hike for
 				<select bind:value={packMinutes}>
@@ -4294,8 +4333,7 @@
 							<textarea rows="6" bind:value={curriculumForm.bullets}></textarea></label>
 						<label class="wide">Official source link
 							<input bind:value={curriculumForm.source_url} placeholder="https://…" /></label>
-						<label><input type="checkbox" bind:checked={curriculumForm.source_verified}
-							style="width:auto" /> Source/code verified against official document</label>
+						<label><input type="checkbox" bind:checked={curriculumForm.source_verified} /> Source/code verified against official document</label>
 						<label class="wide">Linked skills
 							<select multiple size="6" bind:value={curriculumForm.skills}>
 								{#each topoOrder(contentSkills) as sk}
@@ -4793,8 +4831,7 @@
 									{/each}
 								</select>
 							</label>
-							<label><input type="checkbox" bind:checked={hireForm.is_primary}
-								style="width:auto" /> Primary school</label>
+							<label><input type="checkbox" bind:checked={hireForm.is_primary} /> Primary school</label>
 						{:else}
 							<label>Display name (optional)
 								<input bind:value={hireForm.display_name} /></label>
@@ -5194,7 +5231,7 @@
 					{/if}
 					<label class="wide">
 						<span>
-							<input type="checkbox" bind:checked={backendWipe} style="width:auto" />
+							<input type="checkbox" bind:checked={backendWipe} />
 							Wipe the target first if it is non-empty (destroys its data)
 						</span>
 					</label>
@@ -5406,4 +5443,24 @@
 	.fake-link { color: #7cc4ff; text-decoration: underline dotted; cursor: not-allowed; }
 	.reply-box { display: grid; gap: 0.6rem; text-align: left; }
 	.reply-box textarea { width: 100%; }
+
+	/* Backpack pack cards: tap to pack/unpack, amber = packed. */
+	.pack-grid { display: grid; gap: 0.6rem; margin-bottom: 0.8rem;
+		grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+	.pack-card { position: relative; display: grid; gap: 0.15rem;
+		text-align: left; align-content: start; padding: 0.7rem 0.8rem 0.7rem 2.4rem;
+		border-radius: 12px; min-height: 64px; }
+	.pack-card .pack-check { position: absolute; left: 0.7rem; top: 0.7rem;
+		width: 1.15rem; height: 1.15rem; border-radius: 5px;
+		border: 2px solid var(--muted); display: grid; place-items: center;
+		font-size: 0.85rem; font-weight: 800; line-height: 1; color: #451a03; }
+	.pack-card.packed { background: var(--accent-dark); border-color: var(--accent); }
+	.pack-card.packed .pack-check { background: var(--accent); border-color: var(--accent); }
+	.pack-name { font-weight: 650; }
+	.pack-meta { color: var(--muted); font-size: 0.85rem; }
+	.pack-card.packed .pack-meta { color: #fde68a; }
+	.pack-jar { font-size: 0.85rem; color: var(--good); }
+	.pack-jarbar { height: 6px; border-radius: 99px; background: var(--panel);
+		overflow: hidden; margin-top: 0.25rem; }
+	.pack-jarbar span { display: block; height: 100%; background: var(--good); }
 </style>
