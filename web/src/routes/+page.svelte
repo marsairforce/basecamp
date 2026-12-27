@@ -4,6 +4,7 @@
 	import { auth, refreshMe, hasRole } from '../lib/auth.svelte';
 	import AvatarPicker from '../lib/AvatarPicker.svelte';
 	import SegmentedRadio from '../lib/SegmentedRadio.svelte';
+	import { topoOrder, treeRows, allParentSlugs } from '../lib/skillTree';
 
 	let view = $state('home');
 	let error = $state('');
@@ -19,6 +20,7 @@
 	let kioskLevel = $state(2);
 	let kioskCount = $state(10);
 	let kioskSkills = $state<any[]>([]);
+	let kioskSubjects = $state<any[]>([]);
 
 	// player
 	let playing = $state<any>(null); // {skill, items, kiosk}
@@ -44,6 +46,8 @@
 	let teacherData = $state<any>(null);
 	let selectedChild = $state<number>(0);
 	let goalsForm = $state({ minutes_math: 15, minutes_language: 15, days_per_week: 5 });
+	let goalSubjects = $state<Record<string, number>>({ mathematics: 15, language: 15 });
+	let subjectRecords = $state<any[]>([]);
 	let rewards = $state<any[]>([]);
 	let rewardForm = $state<any>({ id: 0, name: '', price: 50, stock: -1, cooldown_days: 0 });
 	// Parent levels: dashboard -> add-child / reward detail /
@@ -118,13 +122,70 @@
 	let pendingInvite = $state(false);
 	let claimError = $state('');
 
-	// content / admin
+	// content: left tabs Skills | Words | Templates, levels
+	// inside each (#content/skills/<slug>/edit). Teacher/parent
+	// read + preview; content_admin/site_admin write.
 	let contentSkills = $state<any[]>([]);
 	let contentWords = $state<any[]>([]);
-	let editSkill = $state<any>(null);
-	let contentLevel = $state<'list' | 'skill' | 'skill-edit' | 'word-new'>('list');
+	let contentTemplates = $state<any[]>([]);
+	let detailSubjectSlug = $state('');
+	const detailSubject = $derived(subjectRecords.find((x: any) => x.slug === detailSubjectSlug) ?? null);
+	let subjectForm = $state<any>(null);
+	let curriculumEntries = $state<any[]>([]);
+	let detailCurriculumId = $state(0);
+	const detailCurriculum = $derived(curriculumEntries.find(
+		(x: any) => x.id === detailCurriculumId) ?? null);
+	let curriculumForm = $state<any>(null);
+	// Province picker: education is provincial in Canada.
+	// Remembered per device; Ontario is the seeded default.
+	const JURISDICTIONS = ['Ontario', 'Alberta', 'British Columbia', 'Manitoba',
+		'New Brunswick', 'Newfoundland and Labrador', 'Nova Scotia',
+		'Prince Edward Island', 'Quebec', 'Saskatchewan',
+		'Northwest Territories', 'Nunavut', 'Yukon'];
+	let jurisdiction = $state('Ontario');
+	try { jurisdiction = localStorage.getItem('basecamp_jurisdiction') || 'Ontario'; } catch { /* noop */ }
+	function setJurisdiction(j: string) {
+		jurisdiction = j;
+		try { localStorage.setItem('basecamp_jurisdiction', j); } catch { /* noop */ }
+	}
+	const visibleCurriculum = $derived(curriculumEntries.filter(
+		(e: any) => e.jurisdiction === jurisdiction));
+	let contentTab = $state<'skills' | 'subjects' | 'curriculum' | 'words' | 'templates'>('skills');
+	let contentLevel = $state('list');
 	let detailSkillSlug = $state('');
 	const detailSkill = $derived(contentSkills.find((x: any) => x.slug === detailSkillSlug) ?? null);
+	let detailTemplateId = $state('');
+	const detailTemplate = $derived(contentTemplates.find((x: any) => x.id === detailTemplateId) ?? null);
+	let detailWord = $state('');
+	const detailWordRow = $derived(contentWords.find((x: any) => x.word === detailWord) ?? null);
+	const canWriteContent = $derived(hasRole('content_admin') || hasRole('site_admin'));
+	// Skills table: flat (sortable; default prerequisite-
+	// topological) or foldable prerequisite tree.
+	let skillViewMode = $state<'flat' | 'tree'>('flat');
+	let skillSortKey = $state('');
+	let skillSortDir = $state<1 | -1>(1);
+	let collapsedSkills = $state<Set<string>>(new Set());
+	const sortedSkills = $derived.by(() => {
+		if (!skillSortKey) return topoOrder(contentSkills);
+		const val = (x: any) => skillSortKey === 'prereqs' ? x.prereqs.length
+			: skillSortKey === 'template' ? x.template_label
+			: x[skillSortKey];
+		return [...contentSkills].sort((a, b) => {
+			const [va, vb] = [val(a), val(b)];
+			const c = typeof va === 'number' ? va - vb
+				: String(va ?? '').localeCompare(String(vb ?? ''));
+			return c * skillSortDir || a.name.localeCompare(b.name);
+		});
+	});
+	const skillTree = $derived(treeRows(contentSkills, collapsedSkills));
+	// Skill form: generated from the template's parameter schema.
+	let skillForm = $state<any>(null);
+	const formTemplate = $derived(contentTemplates.find(
+		(t: any) => t.id === skillForm?.template_id) ?? null);
+	// Preview: same generator students get, answers toggleable.
+	let previewItems = $state<any[]>([]);
+	let previewShowAnswers = $state(true);
+	let previewFor = $state('');
 	let newWord = $state({ word: '', level: 1, kind: 'sight', hint: '' });
 	let adminData = $state<any>(null);
 
@@ -261,7 +322,11 @@
 		if (claimNotice) notice = claimNotice;
 		window.addEventListener('hashchange', () => {
 			if (location.hash === '#parent') parentLevel = 'home';
-			if (location.hash === '#content') contentLevel = 'list';
+			if (location.hash.startsWith('#content')
+					&& auth.me?.user?.auth_method !== 'pin') {
+					if (view === 'content' && contentSkills.length) syncContentFromHash();
+					else loadContent();
+				}
 			// Deep links into admin surfaces, e.g.
 			// #board-admin/schools, #school-admin/teachers,
 			// #settings/database.
@@ -283,6 +348,8 @@
 			picker = p.profiles;
 			const k = await api('/api/kiosk/skills');
 			kioskSkills = k.skills;
+			const ks = await api('/api/kiosk/subjects');
+			kioskSubjects = ks.subjects;
 		} catch (e: any) { error = e.message; }
 	});
 
@@ -322,7 +389,8 @@
 		if (site || hasRole('student')) views.push({ id: 'student', label: '🧒 Student' });
 		if (site || hasRole('parent')) views.push({ id: 'parent', label: '👨‍👩‍👧 Parent' });
 		if (site || hasRole('teacher')) views.push({ id: 'teacher', label: '🍎 Teacher' });
-		if (site || hasRole('content_admin')) views.push({ id: 'content', label: '✏️ Content' });
+		if (site || hasRole('content_admin') || hasRole('teacher') || hasRole('parent'))
+			views.push({ id: 'content', label: '✏️ Content' });
 		if (site || hasRole('board_admin'))
 			views.push({ id: 'board', label: '🏛️ Board admin' });
 		if (site || hasRole('school_admin'))
@@ -337,7 +405,7 @@
 			if (!location.hash.startsWith('#teacher')) location.hash = 'teacher';
 			loadTeacher();
 		}
-		else if (id === 'content') { contentLevel = 'list'; loadContent(); }
+		else if (id === 'content') { history.pushState(null, '', '#content/skills'); loadContent(); }
 		else if (id === 'board') { history.pushState(null, '', '#board-admin/boards'); loadAdmin('board', 'boards'); }
 		else if (id === 'school') { history.pushState(null, '', '#school-admin/schools'); loadAdmin('school', 'schools'); }
 		else if (id === 'settings') { history.pushState(null, '', '#settings/profiles'); loadAdmin('settings', 'profiles'); }
@@ -538,6 +606,8 @@
 	async function loadParent() {
 		await guard(async () => {
 			parentData = await api('/api/parent/children');
+			try { subjectRecords = (await api('/api/content/subjects')).subjects; }
+			catch { subjectRecords = []; }
 			if (parentData.children.length && !selectedChild) {
 				selectedChild = parentData.children[0].id;
 			}
@@ -554,7 +624,10 @@
 	}
 	async function saveGoals() {
 		await guard(async () => {
-			await post('/api/parent/goals', { student_id: selectedChild, ...goalsForm });
+			await post('/api/parent/goals', { student_id: selectedChild, ...goalsForm,
+				minutes_math: goalSubjects['mathematics'] ?? 0,
+				minutes_language: goalSubjects['language'] ?? 0,
+				subjects: goalSubjects });
 			notice = 'Goals saved.';
 		});
 	}
@@ -1060,25 +1133,200 @@
 	}
 	async function loadContent() {
 		await guard(async () => {
-			const s = await api('/api/skills');
-			contentSkills = s.skills;
-			const w = await api('/api/content/words');
+			const [sk, w, t, sub, cur] = await Promise.all([
+				api('/api/content/skills'), api('/api/content/words'),
+				api('/api/content/templates'), api('/api/content/subjects'),
+				api('/api/content/curriculum')]);
+			contentSkills = sk.skills;
 			contentWords = w.words;
+			contentTemplates = t.templates;
+			subjectRecords = sub.subjects;
+			curriculumEntries = cur.entries;
 			view = 'content';
+			syncContentFromHash();
 		});
+	}
+	function contentHash(tab: string, rest = '') {
+		return `#content/${tab}${rest}`;
+	}
+	function goContent(tab: string, rest = '') {
+		history.pushState(null, '', contentHash(tab, rest));
+		syncContentFromHash();
+	}
+	function syncContentFromHash() {
+		const parts = location.hash.replace(/^#content\/?/, '').split('/').filter(Boolean);
+		const tab = (['skills', 'subjects', 'curriculum', 'words', 'templates'].includes(parts[0])
+			? parts[0] : 'skills') as typeof contentTab;
+		contentTab = tab;
+		previewItems = []; previewFor = '';
+		if (tab === 'skills') {
+			if (parts[1] === 'new') { contentLevel = 'skill-new'; startSkillForm(null); }
+			else if (parts[1]) {
+				detailSkillSlug = decodeURIComponent(parts[1]);
+				if (parts[2] === 'edit') {
+					contentLevel = 'skill-edit';
+					const sk = contentSkills.find((x: any) => x.slug === detailSkillSlug);
+					if (sk) startSkillForm(sk);
+				} else {
+					contentLevel = 'skill';
+					loadPreview('skill', detailSkillSlug);
+				}
+			} else contentLevel = 'list';
+		} else if (tab === 'subjects') {
+			if (parts[1] === 'new') {
+				contentLevel = 'subject-new';
+				subjectForm = { slug: '', name: '', icon: '', description: '',
+					sort: subjectRecords.length + 1, strandsText: '' };
+			} else if (parts[1]) {
+				detailSubjectSlug = decodeURIComponent(parts[1]);
+				if (parts[2] === 'edit') {
+					contentLevel = 'subject-edit';
+					const sub = subjectRecords.find((x: any) => x.slug === detailSubjectSlug);
+					if (sub) subjectForm = { ...sub, strandsText: sub.strands.join('\n') };
+				} else contentLevel = 'subject';
+			} else contentLevel = 'list';
+		} else if (tab === 'curriculum') {
+			if (parts[1] === 'new') {
+				contentLevel = 'curriculum-new';
+				curriculumForm = { id: 0, jurisdiction, subject: 'mathematics',
+					grade_min: 1, grade_max: 8, strand: '', code: '', title: '',
+					bullets: '', source_url: '', source_verified: false, skills: [] };
+			} else if (parts[1]) {
+				detailCurriculumId = Number(parts[1]) || 0;
+				if (parts[2] === 'edit') {
+					contentLevel = 'curriculum-edit';
+					const e = curriculumEntries.find((x: any) => x.id === detailCurriculumId);
+					if (e) curriculumForm = { ...e };
+				} else contentLevel = 'curriculum';
+			} else contentLevel = 'list';
+		} else if (tab === 'words') {
+			if (parts[1] === 'new') {
+				contentLevel = 'word-new';
+				newWord = { word: '', level: 1, kind: 'sight', hint: '' };
+			} else if (parts[1]) {
+				detailWord = decodeURIComponent(parts[1]);
+				if (parts[2] === 'edit') {
+					contentLevel = 'word-edit';
+					const w = contentWords.find((x: any) => x.word === detailWord);
+					if (w) newWord = { ...w };
+				} else contentLevel = 'word';
+			} else contentLevel = 'list';
+		} else {
+			if (parts[1]) {
+				detailTemplateId = decodeURIComponent(parts[1]);
+				contentLevel = 'template';
+				loadPreview('template', detailTemplateId);
+			} else contentLevel = 'list';
+		}
+	}
+	async function loadPreview(kind: 'skill' | 'template', id: string) {
+		try {
+			const r = await post(`/api/content/${kind}s/${encodeURIComponent(id)}/preview`,
+				{ count: kind === 'skill' ? 10 : 5 });
+			previewItems = r.items ?? [];
+			previewFor = `${kind}:${id}`;
+		} catch (e: any) { error = e.message; }
+	}
+	function sortSkills(key: string) {
+		if (skillSortKey === key) skillSortDir = (skillSortDir * -1) as 1 | -1;
+		else { skillSortKey = key; skillSortDir = 1; }
+		skillViewMode = 'flat';
+	}
+	function toggleFold(slug: string) {
+		const next = new Set(collapsedSkills);
+		if (next.has(slug)) next.delete(slug); else next.add(slug);
+		collapsedSkills = next;
+	}
+	// Form state from a skill (edit) or a template (new). Param
+	// fields render from the template schema; int-list edits as
+	// comma text and parses back on save.
+	function startSkillForm(skill: any) {
+		if (skill) {
+			skillForm = { slug: skill.slug, name: skill.name, subject: skill.subject,
+				strand: skill.strand, grade: skill.grade, expectation: skill.expectation,
+				template_id: skill.template_id, params: { ...skill.params },
+				prereqs: [...skill.prereqs] };
+		} else {
+			const t = contentTemplates[0];
+			skillForm = { slug: '', name: '', subject: t?.subject_hint ?? 'mathematics',
+				strand: '', grade: 1, expectation: '', template_id: t?.id ?? '',
+				params: {}, prereqs: [] };
+			applyTemplateDefaults();
+		}
+	}
+	function applyTemplateDefaults() {
+		if (!skillForm || !formTemplate) return;
+		const params: any = {};
+		for (const f of formTemplate.fields) {
+			params[f.key] = skillForm.params[f.key] ?? structuredClone(f.default);
+		}
+		skillForm.params = params;
+		if (!skillForm.slug) skillForm.subject = formTemplate.subject_hint;
+	}
+	function paramText(key: string): string {
+		const v = skillForm?.params?.[key];
+		return Array.isArray(v) ? v.join(', ') : String(v ?? '');
+	}
+	function setParam(field: any, raw: string) {
+		if (!skillForm) return;
+		if (field.kind === 'int-list') {
+			skillForm.params[field.key] = raw.split(',')
+				.map((x) => parseInt(x.trim(), 10)).filter((n) => !Number.isNaN(n));
+		} else if (field.kind === 'int') {
+			skillForm.params[field.key] = parseInt(raw, 10) || 0;
+		} else skillForm.params[field.key] = raw;
 	}
 	async function saveSkill() {
 		await guard(async () => {
-			await put(`/api/content/skills/${editSkill.slug}`, {
-				name: editSkill.name, template: editSkill.template,
-				params_json: JSON.stringify(editSkill.params)
-			});
-			const slug = editSkill.slug;
-			editSkill = null;
+			if (!formTemplate) throw new Error('Pick a template first.');
+			const params = { ...skillForm.params };
+			if (formTemplate.op) params.op = formTemplate.op;
+			const body = { slug: skillForm.slug, name: skillForm.name.trim(),
+				subject: skillForm.subject, strand: skillForm.strand.trim(),
+				grade: Number(skillForm.grade), expectation: skillForm.expectation.trim(),
+				template: formTemplate.activity, params, prereqs: skillForm.prereqs };
+			let slug = skillForm.slug;
+			if (slug) await put(`/api/content/skills/${slug}`, body);
+			else slug = (await post('/api/content/skills', body)).slug;
+			notice = `Skill saved (template ${formTemplate.id} v${formTemplate.version}).`;
 			await loadContent();
-			detailSkillSlug = slug;
-			contentLevel = 'skill';
-			notice = 'Skill saved to the user layer.';
+			goContent('skills', `/${slug}`);
+		});
+	}
+	async function saveWord() {
+		await guard(async () => {
+			await post('/api/content/words', { ...newWord, level: Number(newWord.level) });
+			notice = 'Word saved to the user layer.';
+			const word = newWord.word.trim().toLowerCase();
+			await loadContent();
+			goContent('words', `/${encodeURIComponent(word)}`);
+		});
+	}
+	async function saveSubject() {
+		await guard(async () => {
+			const body = { slug: subjectForm.slug, name: subjectForm.name.trim(),
+				icon: subjectForm.icon.trim(), description: subjectForm.description.trim(),
+				sort: Number(subjectForm.sort) || 0,
+				strands: subjectForm.strandsText.split('\n').map((x: string) => x.trim()).filter(Boolean) };
+			let slug = subjectForm.slug;
+			if (slug) await put(`/api/content/subjects/${slug}`, body);
+			else slug = (await post('/api/content/subjects', body)).slug;
+			notice = 'Subject saved.';
+			await loadContent();
+			goContent('subjects', `/${slug}`);
+		});
+	}
+	async function saveCurriculum() {
+		await guard(async () => {
+			const body = { ...curriculumForm,
+				grade_min: Number(curriculumForm.grade_min),
+				grade_max: Number(curriculumForm.grade_max) };
+			let id = curriculumForm.id;
+			if (id) await put(`/api/content/curriculum/${id}`, body);
+			else id = (await post('/api/content/curriculum', body)).id;
+			notice = 'Curriculum entry saved.';
+			await loadContent();
+			goContent('curriculum', `/${id}`);
 		});
 	}
 	// ----- taxonomy admin: boards, schools, holidays -----
@@ -1474,8 +1722,9 @@
 		<label>Subject
 			<select bind:value={assignSubject}>
 				<option value="all">All</option>
-				<option value="mathematics">Mathematics</option>
-				<option value="language">Language</option>
+				{#each [...new Set(c.analytics.skills.map((r: any) => r.skill.subject))] as sub}
+					<option value={sub}>{sub}</option>
+				{/each}
 			</select>
 		</label>
 		<label>Levels
@@ -1553,8 +1802,9 @@
 			<label>Subject
 				<select bind:value={coverageSubject}>
 					<option value="all">All</option>
-					<option value="mathematics">Mathematics</option>
-					<option value="language">Language</option>
+					{#each [...new Set(c.analytics.skills.map((r: any) => r.skill.subject))] as sub}
+						<option value={sub}>{sub}</option>
+					{/each}
 				</select>
 			</label>
 			<label><input type="checkbox" bind:checked={showUnseen} /> Show unseen skills</label>
@@ -1656,6 +1906,50 @@
 {/snippet}
 
 
+{#snippet previewPanel(kind: 'skill' | 'template', id: string)}
+	<div class="preview">
+		<div class="row" style="justify-content:space-between;align-items:center">
+			<h3>Preview a set</h3>
+			<div class="row">
+				<label><input type="checkbox" bind:checked={previewShowAnswers} style="width:auto" />
+					Show answers</label>
+				<button onclick={() => loadPreview(kind, id)}>↻ Regenerate</button>
+			</div>
+		</div>
+		<p class="muted small">Generated by the same engine students get; nothing is recorded.</p>
+		{#if previewFor === `${kind}:${id}`}
+			<ol class="preview-list">
+				{#each previewItems as it}
+					<li>
+						<p class="prompt">{it.prompt}</p>
+						{#if it.kind === 'choice'}
+							<div class="choices">
+								{#each it.choices as c}<button class="big" disabled>{c}</button>{/each}
+							</div>
+						{:else if it.kind === 'entry-number' || it.kind === 'entry-word'}
+							<input class="entry" disabled placeholder={it.kind === 'entry-number' ? 'type a number' : 'type the word'} />
+						{:else if it.kind === 'number-line'}
+							<input class="line" type="range" min={it.line_min} max={it.line_max}
+								step={it.line_step} disabled />
+							<div class="row" style="justify-content:space-between">
+								<span>{it.line_min}</span><span>{it.line_max}</span></div>
+						{:else if it.kind === 'match'}
+							<div class="match">
+								<div>{#each it.left as l}<button class="big" disabled>{l}</button>{/each}</div>
+								<div>{#each it.right as r}<button class="big" disabled>{r}</button>{/each}</div>
+							</div>
+						{/if}
+						{#if previewShowAnswers}
+							<p class="good">Answer: {it.answer}</p>
+							<p class="muted small">{it.explanation}</p>
+						{/if}
+					</li>
+				{/each}
+			</ol>
+		{:else}<p class="muted">Generating…</p>{/if}
+	</div>
+{/snippet}
+
 {#snippet teacherCrumbs(crumbs: { label: string; href?: string }[])}
 	<nav class="breadcrumbs" aria-label="Breadcrumb">
 		{#each crumbs as c, i}
@@ -1701,7 +1995,7 @@
 					<option value="language">Language</option>
 				</select>
 				<select bind:value={kioskLevel} aria-label="Level">
-					{#each [1, 2, 3, 4] as l}<option value={l}>Level {l}</option>{/each}
+					{#each [1,2,3,4,5,6,7,8,9,10,11,12] as l}<option value={l}>Level {l}</option>{/each}
 				</select>
 				<select bind:value={kioskCount} aria-label="Questions">
 					{#each [5, 10, 15, 20] as n}<option value={n}>{n} questions</option>{/each}
@@ -1892,8 +2186,8 @@
 		</div>
 	</div>
 	<p class="muted">
-		Goal: {home.goals.minutes_math} min math + {home.goals.minutes_language} min language
-		· done so far: {Math.round(home.goals.credit_math)} + {Math.round(home.goals.credit_language)}
+		Goal: {(home.goals.subjects ?? []).map((g: any) =>
+			`${g.minutes} min ${g.label} (${Math.round(g.credit)} done)`).join(' + ')}
 		{#if home.goals.plan_done_today}· ✅ plan complete today{/if}
 	</p>
 	<h2>Today’s plan</h2>
@@ -2110,8 +2404,15 @@
 				<p class="muted">Default 30 minutes total. Raise toward
 					30 per subject as the habit sticks. Credit is weighted
 					frontier work — easy repeats stop counting.</p>
-				<label>Math minutes <input type="number" bind:value={goalsForm.minutes_math} /></label>
-				<label>Language minutes <input type="number" bind:value={goalsForm.minutes_language} /></label>
+				<p class="muted small">Plan subjects — minutes per subject in the daily plan.
+					Zero drops a subject from the plan.</p>
+				{#each subjectRecords as sub}
+					<label>{sub.icon} {sub.name} minutes
+						<input type="number" min="0" max="120"
+							value={goalSubjects[sub.slug] ?? 0}
+							onchange={(e) => (goalSubjects[sub.slug] =
+								Number(e.currentTarget.value) || 0)} /></label>
+				{/each}
 				<label>Days/week <input type="number" bind:value={goalsForm.days_per_week} /></label>
 				<p><button class="primary" onclick={saveGoals}>Save goals</button></p>
 				<h3>Recommend a set</h3>
@@ -2616,104 +2917,565 @@
 	{/if}
 
 {:else if view === 'content'}
-	{@render teacherCrumbs(
-		contentLevel === 'list' ? [{ label: '✏️ Content' }]
-		: contentLevel === 'word-new' ? [
-			{ label: '✏️ Content', href: '#content' }, { label: 'Words' }, { label: 'New word' }]
-		: [
-			{ label: '✏️ Content', href: '#content' },
-			{ label: 'Skills' },
-			{ label: detailSkill?.name ?? detailSkillSlug },
-			...(contentLevel === 'skill-edit' ? [{ label: 'Edit' }] : [])])}
-	<h1>✏️ Content admin</h1>
-	{#if contentLevel === 'skill' && detailSkill}
-		<div class="panel">
-			<div class="row" style="justify-content:space-between;align-items:center">
-				<h2>{detailSkill.name}</h2>
-				<button class="primary" onclick={() => {
-					editSkill = { ...detailSkill }; contentLevel = 'skill-edit';
-				}}>Edit skill</button>
-			</div>
-			<table><tbody>
-				<tr><th>Name</th><td>{detailSkill.name}</td></tr>
-				<tr><th>Slug</th><td><code>{detailSkill.slug}</code></td></tr>
-				<tr><th>Subject</th><td>{detailSkill.subject}</td></tr>
-				<tr><th>Grade</th><td>{detailSkill.grade}</td></tr>
-				<tr><th>Template</th><td>{detailSkill.template}</td></tr>
-				<tr><th>Prereqs</th><td>{detailSkill.prereqs.join(', ') || '—'}</td></tr>
-				<tr><th>Params</th><td><code>{JSON.stringify(detailSkill.params)}</code></td></tr>
-			</tbody></table>
-			<p><button onclick={() => (contentLevel = 'list')}>← All skills</button></p>
+	{@render teacherCrumbs([
+		{ label: '✏️ Content', ...(contentLevel !== 'list' ? { href: contentHash(contentTab) } : {}) },
+		{ label: contentTab === 'skills' ? 'Skills' : contentTab === 'subjects' ? 'Subjects' : contentTab === 'curriculum' ? 'Curriculum' : contentTab === 'words' ? 'Words' : 'Templates',
+			...(contentLevel !== 'list' ? { href: contentHash(contentTab) } : {}) },
+		...(contentLevel === 'skill' || contentLevel === 'skill-edit'
+			? [{ label: detailSkill?.name ?? detailSkillSlug,
+				...(contentLevel === 'skill-edit' ? { href: contentHash('skills', `/${detailSkillSlug}`) } : {}) }]
+			: contentLevel === 'skill-new' ? [{ label: 'New skill' }]
+			: contentLevel === 'word' || contentLevel === 'word-edit'
+				? [{ label: detailWord,
+					...(contentLevel === 'word-edit' ? { href: contentHash('words', `/${encodeURIComponent(detailWord)}`) } : {}) }]
+			: contentLevel === 'word-new' ? [{ label: 'New word' }]
+			: contentLevel === 'subject' || contentLevel === 'subject-edit'
+				? [{ label: detailSubject?.name ?? detailSubjectSlug,
+					...(contentLevel === 'subject-edit' ? { href: contentHash('subjects', `/${detailSubjectSlug}`) } : {}) }]
+			: contentLevel === 'subject-new' ? [{ label: 'New subject' }]
+			: contentLevel === 'curriculum' || contentLevel === 'curriculum-edit'
+				? [{ label: detailCurriculum?.title ?? 'Entry',
+					...(contentLevel === 'curriculum-edit' ? { href: contentHash('curriculum', `/${detailCurriculumId}`) } : {}) }]
+			: contentLevel === 'curriculum-new' ? [{ label: 'New entry' }]
+			: contentLevel === 'template' ? [{ label: detailTemplate?.label ?? detailTemplateId }]
+			: []),
+		...(contentLevel.endsWith('-edit') ? [{ label: 'Edit' }] : []),
+	])}
+	<h1>✏️ Content</h1>
+	<p class="muted">A <strong>skill</strong> is data: a template instance plus curriculum
+		metadata. A <strong>template</strong> is code: activity type + generator + parameter
+		schema. {canWriteContent ? 'Your edits land in the user layer; seed files stay untouched.'
+			: 'You have read access — browse and preview before assigning.'}</p>
+	<div class="settings-layout">
+		<div class="settings-nav" role="tablist" aria-label="Content sections">
+			<button role="tab" aria-selected={contentTab === 'skills'}
+				class:active={contentTab === 'skills'}
+				onclick={() => goContent('skills')}>Skills</button>
+			<button role="tab" aria-selected={contentTab === 'subjects'}
+				class:active={contentTab === 'subjects'}
+				onclick={() => goContent('subjects')}>Subjects</button>
+			<button role="tab" aria-selected={contentTab === 'curriculum'}
+				class:active={contentTab === 'curriculum'}
+				onclick={() => goContent('curriculum')}>Curriculum</button>
+			<button role="tab" aria-selected={contentTab === 'words'}
+				class:active={contentTab === 'words'}
+				onclick={() => goContent('words')}>Words</button>
+			<button role="tab" aria-selected={contentTab === 'templates'}
+				class:active={contentTab === 'templates'}
+				onclick={() => goContent('templates')}>Templates</button>
 		</div>
-	{:else if contentLevel === 'skill-edit' && editSkill}
-		<div class="panel">
-			<h2>Edit {editSkill.slug}</h2>
-			<div class="edit-form">
-				<label>Name <input bind:value={editSkill.name} /></label>
-				<label>Template
-					<select bind:value={editSkill.template}>
-						{#each ['choice', 'entry-number', 'entry-word', 'match', 'number-line'] as t}
-							<option value={t}>{t}</option>
+		<div class="settings-content">
+		{#if contentTab === 'skills'}
+			{#if (contentLevel === 'skill-edit' || contentLevel === 'skill-new') && skillForm}
+				<div class="panel">
+					<h2>{contentLevel === 'skill-new' ? 'New skill' : `Edit ${skillForm.slug}`}</h2>
+					<div class="edit-form">
+						<label>Name <input bind:value={skillForm.name} /></label>
+						{#if contentLevel === 'skill-new'}
+							<label>Slug <input bind:value={skillForm.slug} placeholder="blank = from name" /></label>
+						{/if}
+						<label>Subject
+							<select bind:value={skillForm.subject}>
+								{#each subjectRecords as sub}
+									<option value={sub.slug}>{sub.icon} {sub.name}</option>
+								{/each}
+							</select>
+						</label>
+						<label>Strand <input bind:value={skillForm.strand} list="strand-list"
+							placeholder="B. Number" />
+							<datalist id="strand-list">
+								{#each subjectRecords.find((x: any) => x.slug === skillForm.subject)?.strands ?? [] as st}
+									<option value={st}></option>
+								{/each}
+							</datalist>
+						</label>
+						<label>Nominal grade (adults only)
+							<select bind:value={skillForm.grade}>
+								{#each [1,2,3,4,5,6,7,8,9,10,11,12] as g}
+									<option value={g}>Grade {g}</option>
+								{/each}
+							</select>
+						</label>
+						<label>Expectation tag <input bind:value={skillForm.expectation}
+							placeholder="B2 Operations" /></label>
+						<label class="wide">Template
+							<select bind:value={skillForm.template_id}
+								onchange={applyTemplateDefaults}>
+								{#each contentTemplates as t}
+									<option value={t.id}>{t.label} — {t.activity} · v{t.version}</option>
+								{/each}
+							</select>
+						</label>
+						{#if formTemplate}
+							<p class="muted wide">{formTemplate.description}
+								Activity: <code>{formTemplate.activity}</code> ·
+								generator: <code>{formTemplate.op || '—'}</code> ·
+								version {formTemplate.version}</p>
+							{#each formTemplate.fields as f}
+								<label>{f.label}
+									<input value={paramText(f.key)}
+										inputmode={f.kind === 'int' ? 'numeric' : undefined}
+										onchange={(e) => setParam(f, e.currentTarget.value)} />
+									{#if f.help}<span class="muted small">{f.help}</span>{/if}
+									{#if f.min != null}<span class="muted small">{f.min}–{f.max}</span>{/if}
+								</label>
+							{/each}
+						{/if}
+						<label class="wide">Prerequisites
+							<select multiple size="6" bind:value={skillForm.prereqs}>
+								{#each topoOrder(contentSkills.filter((x: any) => x.slug !== skillForm.slug)) as x}
+									<option value={x.slug}>{x.name} (grade {x.grade})</option>
+								{/each}
+							</select>
+							<span class="muted small">Ctrl/Cmd-click for several. Cycles are refused.</span>
+						</label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveSkill}>Save skill</button>
+						<button onclick={() => goContent('skills',
+							skillForm.slug ? `/${skillForm.slug}` : '')}>Cancel</button>
+					</div>
+				</div>
+			{:else if contentLevel === 'skill' && detailSkill}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailSkill.name}</h2>
+						{#if canWriteContent}
+							<button class="primary"
+								onclick={() => goContent('skills', `/${detailSkill.slug}/edit`)}>Edit skill</button>
+						{/if}
+					</div>
+					{#if detailSkill.needs_review}
+						<p class="warn">⚠️ Authored against template v{detailSkill.template_version};
+							current is v{detailSkill.template_current_version}. It keeps working —
+							review when convenient.</p>
+					{/if}
+					<table><tbody>
+						<tr><th>Slug</th><td><code>{detailSkill.slug}</code></td></tr>
+						<tr><th>Subject / strand</th><td>{detailSkill.subject} · {detailSkill.strand}</td></tr>
+						<tr><th>Nominal grade</th><td>{detailSkill.grade} (adults only)</td></tr>
+						<tr><th>Expectation</th><td>{detailSkill.expectation || '—'}</td></tr>
+						<tr><th>Template</th><td>
+							<button class="linklike"
+								onclick={() => goContent('templates', `/${detailSkill.template_id}`)}>
+								{detailSkill.template_label}</button>
+							<code>{detailSkill.template_id}</code> v{detailSkill.template_version}
+							(activity {detailSkill.template})</td></tr>
+						<tr><th>Parameters</th><td><code>{JSON.stringify(detailSkill.params)}</code></td></tr>
+						<tr><th>Prerequisites</th><td>
+							{#each detailSkill.prereqs as p}
+								<button class="linklike" onclick={() => goContent('skills', `/${p}`)}>{p}</button>{' '}
+							{:else}—{/each}</td></tr>
+						<tr><th>Curriculum</th><td>
+							{#each curriculumEntries.filter((e: any) =>
+								(detailSkill.curriculum_ids ?? []).includes(e.id)) as e}
+								<button class="linklike" onclick={() => {
+									setJurisdiction(e.jurisdiction);
+									goContent('curriculum', `/${e.id}`);
+								}}>{e.title}</button>
+								<span class="muted">({e.jurisdiction}{e.code ? ` · ${e.code}` : ''})</span><br />
+							{:else}—{/each}</td></tr>
+						<tr><th>Dependents</th><td>
+							{#each detailSkill.dependents as p}
+								<button class="linklike" onclick={() => goContent('skills', `/${p}`)}>{p}</button>{' '}
+							{:else}—{/each}</td></tr>
+					</tbody></table>
+					{@render previewPanel('skill', detailSkill.slug)}
+					<p><button onclick={() => goContent('skills')}>← All skills</button></p>
+				</div>
+			{:else}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>Skills ({contentSkills.length})</h2>
+						{#if canWriteContent}
+							<button class="primary" onclick={() => goContent('skills', '/new')}>New skill</button>
+						{/if}
+					</div>
+					<div class="row">
+						<SegmentedRadio name="skill-view" ariaLabel="Skills view" bind:value={skillViewMode}
+							options={[{ value: 'flat', label: 'Table' }, { value: 'tree', label: 'Prerequisite tree' }]} />
+						{#if skillViewMode === 'tree'}
+							<button onclick={() => (collapsedSkills = new Set())}>Expand all</button>
+							<button onclick={() => (collapsedSkills = new Set(allParentSlugs(contentSkills)))}>Collapse all</button>
+						{:else if skillSortKey}
+							<button onclick={() => (skillSortKey = '')}>Reset to prerequisite order</button>
+						{/if}
+					</div>
+					{#if skillViewMode === 'tree'}
+						<p class="muted small">Dependents fold under their primary (first)
+							prerequisite; other prerequisites show in the row.</p>
+					{/if}
+					<table>
+						<thead><tr>
+							<th><button class="linklike" onclick={() => sortSkills('name')}>Skill{skillSortKey === 'name' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+							<th><button class="linklike" onclick={() => sortSkills('subject')}>Subject{skillSortKey === 'subject' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+							<th><button class="linklike" onclick={() => sortSkills('strand')}>Strand{skillSortKey === 'strand' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+							<th><button class="linklike" onclick={() => sortSkills('grade')}>Grade{skillSortKey === 'grade' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+							<th><button class="linklike" onclick={() => sortSkills('template')}>Template{skillSortKey === 'template' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+							<th><button class="linklike" onclick={() => sortSkills('prereqs')}>Prereqs{skillSortKey === 'prereqs' ? (skillSortDir === 1 ? ' ↑' : ' ↓') : ''}</button></th>
+						</tr></thead>
+						<tbody>
+							{#if skillViewMode === 'tree'}
+								{#each skillTree as row}
+									<tr class="clickable" onclick={() => goContent('skills', `/${row.skill.slug}`)}>
+										<td style="padding-left:{0.5 + row.depth * 1.4}rem">
+											{#if row.hasChildren}
+												<button class="linklike" aria-label="Fold"
+													onclick={(e) => { e.stopPropagation(); toggleFold(row.skill.slug); }}>
+													{collapsedSkills.has(row.skill.slug) ? '▸' : '▾'}</button>
+											{/if}
+											{row.skill.name}
+											{#if row.skill.needs_review}<span class="badge">needs review</span>{/if}
+										</td>
+										<td>{row.skill.subject}</td><td>{row.skill.strand}</td>
+										<td>{row.skill.grade}</td><td>{row.skill.template_label}</td>
+										<td>{row.skill.prereqs.join(', ')}</td>
+									</tr>
+								{/each}
+							{:else}
+								{#each sortedSkills as s}
+									<tr class="clickable" onclick={() => goContent('skills', `/${s.slug}`)}>
+										<td>{s.name}
+											{#if s.needs_review}<span class="badge">needs review</span>{/if}</td>
+										<td>{s.subject}</td><td>{s.strand}</td><td>{s.grade}</td>
+										<td>{s.template_label}</td><td>{s.prereqs.join(', ')}</td>
+									</tr>
+								{/each}
+							{/if}
+						</tbody>
+					</table>
+					{#if canWriteContent}
+						<div class="row">
+							<button onclick={async () => { await guard(async () => {
+								const r = await post('/api/content/reload', {});
+								notice = `Reloaded ${r.skills} skills, ${r.words} words.`;
+								await loadContent();
+							}); }}>Reload from files</button>
+							<a class="btn" href="/api/content/export">Export overlay CSV</a>
+						</div>
+					{/if}
+				</div>
+			{/if}
+		{:else if contentTab === 'subjects'}
+			{#if (contentLevel === 'subject-new' || contentLevel === 'subject-edit') && subjectForm}
+				<div class="panel">
+					<h2>{contentLevel === 'subject-new' ? 'New subject' : `Edit ${subjectForm.slug}`}</h2>
+					<div class="edit-form">
+						<label>Name <input bind:value={subjectForm.name} /></label>
+						{#if contentLevel === 'subject-new'}
+							<label>Slug <input bind:value={subjectForm.slug} placeholder="blank = from name" /></label>
+						{/if}
+						<label>Icon <input bind:value={subjectForm.icon} placeholder="🔬" /></label>
+						<label>Sort <input type="number" bind:value={subjectForm.sort} /></label>
+						<label class="wide">Description
+							<textarea rows="2" bind:value={subjectForm.description}></textarea></label>
+						<label class="wide">Strands (one per line)
+							<textarea rows="6" bind:value={subjectForm.strandsText}></textarea></label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveSubject}>Save subject</button>
+						<button onclick={() => goContent('subjects',
+							subjectForm.slug ? `/${subjectForm.slug}` : '')}>Cancel</button>
+					</div>
+				</div>
+			{:else if contentLevel === 'subject' && detailSubject}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailSubject.icon} {detailSubject.name}</h2>
+						{#if canWriteContent}
+							<button class="primary"
+								onclick={() => goContent('subjects', `/${detailSubject.slug}/edit`)}>Edit subject</button>
+						{/if}
+					</div>
+					<p class="muted">{detailSubject.description}</p>
+					<table><tbody>
+						<tr><th>Slug</th><td><code>{detailSubject.slug}</code></td></tr>
+						<tr><th>Skills</th><td>{detailSubject.skill_count}</td></tr>
+						<tr><th>Strands</th><td>{detailSubject.strands.join(' · ') || '—'}</td></tr>
+					</tbody></table>
+					<h3>Skills in this subject</h3>
+					{#each topoOrder(contentSkills.filter((x: any) => x.subject === detailSubject.slug)) as sk}
+						<p><button class="linklike" onclick={() => goContent('skills', `/${sk.slug}`)}>
+							{sk.name}</button> <span class="muted">grade {sk.grade} · {sk.strand}</span></p>
+					{:else}<p class="muted">No skills yet.</p>{/each}
+					<p><button onclick={() => goContent('subjects')}>← All subjects</button></p>
+				</div>
+			{:else}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>Subjects ({subjectRecords.length})</h2>
+						{#if canWriteContent}
+							<button class="primary" onclick={() => goContent('subjects', '/new')}>New subject</button>
+						{/if}
+					</div>
+					<p class="muted">Subjects are data. Music is its own subject here;
+						Ontario files it under The Arts.</p>
+					<table>
+						<thead><tr><th>Subject</th><th>Slug</th><th>Strands</th><th>Skills</th></tr></thead>
+						<tbody>
+							{#each subjectRecords as sub}
+								<tr class="clickable" onclick={() => goContent('subjects', `/${sub.slug}`)}>
+									<td>{sub.icon} {sub.name}</td><td><code>{sub.slug}</code></td>
+									<td>{sub.strands.length}</td><td>{sub.skill_count}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+		{:else if contentTab === 'curriculum'}
+			<div class="panel">
+				<div class="row" style="justify-content:space-between;align-items:center">
+					<label>Province / territory
+						<select value={jurisdiction}
+							onchange={(e) => setJurisdiction(e.currentTarget.value)}>
+							{#each JURISDICTIONS as j}<option value={j}>{j}</option>{/each}
+						</select>
+					</label>
+					{#if canWriteContent && contentLevel === 'list'}
+						<button class="primary" onclick={() => goContent('curriculum', '/new')}>New entry</button>
+					{/if}
+				</div>
+				<p class="muted small">Education is provincial in Canada — reference
+					entries are distilled in our own words, with official sources linked.</p>
+			</div>
+			{#if (contentLevel === 'curriculum-new' || contentLevel === 'curriculum-edit') && curriculumForm}
+				<div class="panel">
+					<h2>{contentLevel === 'curriculum-new' ? 'New curriculum entry' : 'Edit entry'}</h2>
+					<div class="edit-form">
+						<label>Jurisdiction
+							<select bind:value={curriculumForm.jurisdiction}>
+								{#each JURISDICTIONS as j}<option value={j}>{j}</option>{/each}
+							</select>
+						</label>
+						<label>Subject
+							<select bind:value={curriculumForm.subject}>
+								{#each subjectRecords as sub}
+									<option value={sub.slug}>{sub.icon} {sub.name}</option>
+								{/each}
+							</select>
+						</label>
+						<label>Grade from
+							<select bind:value={curriculumForm.grade_min}>
+								{#each [1,2,3,4,5,6,7,8,9,10,11,12] as g}<option value={g}>{g}</option>{/each}
+							</select>
+						</label>
+						<label>Grade to
+							<select bind:value={curriculumForm.grade_max}>
+								{#each [1,2,3,4,5,6,7,8,9,10,11,12] as g}<option value={g}>{g}</option>{/each}
+							</select>
+						</label>
+						<label>Strand <input bind:value={curriculumForm.strand} /></label>
+						<label>Expectation code <input bind:value={curriculumForm.code}
+							placeholder="B2 (blank if unknown)" /></label>
+						<label class="wide">Title <input bind:value={curriculumForm.title} /></label>
+						<label class="wide">Distilled summary (own words, one bullet per line)
+							<textarea rows="6" bind:value={curriculumForm.bullets}></textarea></label>
+						<label class="wide">Official source link
+							<input bind:value={curriculumForm.source_url} placeholder="https://…" /></label>
+						<label><input type="checkbox" bind:checked={curriculumForm.source_verified}
+							style="width:auto" /> Source/code verified against official document</label>
+						<label class="wide">Linked skills
+							<select multiple size="6" bind:value={curriculumForm.skills}>
+								{#each topoOrder(contentSkills) as sk}
+									<option value={sk.slug}>{sk.name} (grade {sk.grade})</option>
+								{/each}
+							</select>
+						</label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveCurriculum}>Save entry</button>
+						<button onclick={() => goContent('curriculum',
+							curriculumForm.id ? `/${curriculumForm.id}` : '')}>Cancel</button>
+					</div>
+				</div>
+			{:else if contentLevel === 'curriculum' && detailCurriculum}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailCurriculum.title}</h2>
+						{#if canWriteContent}
+							<button class="primary"
+								onclick={() => goContent('curriculum', `/${detailCurriculum.id}/edit`)}>Edit entry</button>
+						{/if}
+					</div>
+					<p class="muted">{detailCurriculum.jurisdiction} · {detailCurriculum.subject} ·
+						grades {detailCurriculum.grade_min}–{detailCurriculum.grade_max} ·
+						{detailCurriculum.strand}{detailCurriculum.code ? ` · ${detailCurriculum.code}` : ''}
+						{#if !detailCurriculum.source_verified}
+							<span class="badge">code/source unverified</span>{/if}</p>
+					<ul>
+						{#each detailCurriculum.bullets.split('\n').filter(Boolean) as b}
+							<li>{b.replace(/^•\s*/, '')}</li>
 						{/each}
-					</select>
-				</label>
-				<label class="wide">Params (JSON)
-					<textarea rows="3" value={JSON.stringify(editSkill.params)}
-						onchange={(e) => { try { editSkill.params = JSON.parse(e.currentTarget.value); } catch { error = 'params is not valid JSON'; } }}></textarea>
-				</label>
-			</div>
-			<div class="row">
-				<button class="primary" onclick={saveSkill}>Save</button>
-				<button onclick={() => { editSkill = null; contentLevel = 'skill'; }}>Cancel</button>
-			</div>
+					</ul>
+					{#if detailCurriculum.source_url}
+						<p>Official source: <a href={detailCurriculum.source_url}
+							target="_blank" rel="noopener">{detailCurriculum.source_url}</a></p>
+					{/if}
+					<h3>Linked skills</h3>
+					{#each detailCurriculum.skills as slug}
+						<p><button class="linklike" onclick={() => goContent('skills', `/${slug}`)}>
+							{contentSkills.find((x: any) => x.slug === slug)?.name ?? slug}</button></p>
+					{:else}<p class="muted">No skills linked yet.</p>{/each}
+					<p><button onclick={() => goContent('curriculum')}>← All entries</button></p>
+				</div>
+			{:else}
+				<div class="panel">
+					<h2>{jurisdiction} curriculum reference ({visibleCurriculum.length})</h2>
+					{#if visibleCurriculum.length}
+						<table>
+							<thead><tr><th>Entry</th><th>Subject</th><th>Grades</th>
+								<th>Strand</th><th>Code</th><th>Skills</th></tr></thead>
+							<tbody>
+								{#each visibleCurriculum as e}
+									<tr class="clickable" onclick={() => goContent('curriculum', `/${e.id}`)}>
+										<td>{e.title}
+											{#if !e.source_verified}<span class="badge">unverified</span>{/if}</td>
+										<td>{e.subject}</td>
+										<td>{e.grade_min}–{e.grade_max}</td>
+										<td>{e.strand}</td><td>{e.code || '—'}</td>
+										<td>{e.skills.length}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					{:else}
+						<p class="muted">No reference entries yet for {jurisdiction}.
+							Ontario is seeded; other provinces land as their curricula
+							are distilled{canWriteContent ? ' — or add the first entry above' : ''}.</p>
+					{/if}
+				</div>
+			{/if}
+		{:else if contentTab === 'words'}
+			{#if contentLevel === 'word-new' || contentLevel === 'word-edit'}
+				<div class="panel">
+					<h2>{contentLevel === 'word-new' ? 'New word' : `Edit ${detailWord}`}</h2>
+					<div class="edit-form">
+						<label>Word <input bind:value={newWord.word}
+							disabled={contentLevel === 'word-edit'} /></label>
+						<label>Level
+							<select bind:value={newWord.level}>
+								{#each [1,2,3,4,5,6,7,8,9,10,11,12] as g}
+									<option value={g}>Level {g}</option>
+								{/each}
+							</select>
+						</label>
+						<label>Kind
+							<select bind:value={newWord.kind}>
+								<option value="sight">Sight word</option>
+								<option value="vocab">Vocabulary</option>
+							</select>
+						</label>
+						<label>Hint / meaning <input bind:value={newWord.hint} /></label>
+					</div>
+					<div class="row">
+						<button class="primary" onclick={saveWord}>Save word</button>
+						<button onclick={() => goContent('words',
+							contentLevel === 'word-edit' ? `/${encodeURIComponent(detailWord)}` : '')}>Cancel</button>
+					</div>
+				</div>
+			{:else if contentLevel === 'word' && detailWordRow}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>{detailWordRow.word}</h2>
+						{#if canWriteContent}
+							<button class="primary"
+								onclick={() => goContent('words', `/${encodeURIComponent(detailWordRow.word)}/edit`)}>Edit word</button>
+						{/if}
+					</div>
+					<table><tbody>
+						<tr><th>Level</th><td>{detailWordRow.level}</td></tr>
+						<tr><th>Kind</th><td>{detailWordRow.kind}</td></tr>
+						<tr><th>Hint / meaning</th><td>{detailWordRow.hint || '—'}</td></tr>
+						<tr><th>Source</th><td>{detailWordRow.source}</td></tr>
+					</tbody></table>
+					<p><button onclick={() => goContent('words')}>← All words</button></p>
+				</div>
+			{:else}
+				<div class="panel">
+					<div class="row" style="justify-content:space-between;align-items:center">
+						<h2>Words ({contentWords.length})</h2>
+						{#if canWriteContent}
+							<button class="primary" onclick={() => goContent('words', '/new')}>New word</button>
+						{/if}
+					</div>
+					<table>
+						<thead><tr><th>Word</th><th>Level</th><th>Kind</th><th>Hint</th><th>Source</th></tr></thead>
+						<tbody>
+							{#each contentWords as w}
+								<tr class="clickable"
+									onclick={() => goContent('words', `/${encodeURIComponent(w.word)}`)}>
+									<td>{w.word}</td><td>{w.level}</td><td>{w.kind}</td>
+									<td>{w.hint}</td><td>{w.source}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+		{:else}
+			{#if contentLevel === 'template' && detailTemplate}
+				<div class="panel">
+					<h2>{detailTemplate.label}</h2>
+					<p class="muted">{detailTemplate.description} Templates are code —
+						this registry view is read-only; a new template kind is a code
+						change (docs/CONTENT.md).</p>
+					<table><tbody>
+						<tr><th>Slug</th><td><code>{detailTemplate.id}</code></td></tr>
+						<tr><th>Version</th><td>{detailTemplate.version}</td></tr>
+						<tr><th>Activity type</th><td>{detailTemplate.activity}</td></tr>
+						<tr><th>Generator</th><td><code>{detailTemplate.op || '—'}</code></td></tr>
+						<tr><th>Subject hint</th><td>{detailTemplate.subject_hint}</td></tr>
+					</tbody></table>
+					<h3>Parameter schema</h3>
+					{#if detailTemplate.fields.length}
+						<table>
+							<thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Range</th><th>Help</th></tr></thead>
+							<tbody>
+								{#each detailTemplate.fields as f}
+									<tr><td>{f.label} <code>{f.key}</code></td><td>{f.kind}</td>
+										<td><code>{JSON.stringify(f.default)}</code></td>
+										<td>{f.min != null ? `${f.min}–${f.max}` : '—'}</td>
+										<td>{f.help}</td></tr>
+								{/each}
+							</tbody>
+						</table>
+					{:else}<p class="muted">No parameters — fixed generator.</p>{/if}
+					<h3>Skills using it ({detailTemplate.skill_count})</h3>
+					{#each Object.entries(detailTemplate.skills_by_version ?? {}) as [v, n]}
+						<p class="muted small">v{v}: {n} skill(s){v !== detailTemplate.version ? ' — needs review' : ''}</p>
+					{/each}
+					{#each detailTemplate.skills as s}
+						<p><button class="linklike" onclick={() => goContent('skills', `/${s.slug}`)}>
+							{s.name}</button> <code>{s.slug}</code> · authored v{s.template_version}</p>
+					{:else}<p class="muted">No skills yet.</p>{/each}
+					{@render previewPanel('template', detailTemplate.id)}
+					<p><button onclick={() => goContent('templates')}>← All templates</button></p>
+				</div>
+			{:else}
+				<div class="panel">
+					<h2>Templates ({contentTemplates.length})</h2>
+					<p class="muted">Loaded template kinds, read-only. Adding a skill is
+						data; adding a template is code.</p>
+					<table>
+						<thead><tr><th>Template</th><th>Slug</th><th>Version</th>
+							<th>Activity</th><th>Parameters</th><th>Skills</th></tr></thead>
+						<tbody>
+							{#each contentTemplates as t}
+								<tr class="clickable" onclick={() => goContent('templates', `/${t.id}`)}>
+									<td>{t.label}</td><td><code>{t.id}</code></td>
+									<td>{t.version}</td><td>{t.activity}</td>
+									<td>{t.fields.map((f: any) => f.key).join(', ') || '—'}</td>
+									<td>{t.skill_count}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+		{/if}
 		</div>
-	{:else if contentLevel === 'word-new'}
-		<div class="panel">
-			<h2>New word</h2>
-			<div class="edit-form">
-				<label>Word <input bind:value={newWord.word} /></label>
-				<label>Level <input type="number" bind:value={newWord.level} /></label>
-			</div>
-			<div class="row">
-				<button class="primary" onclick={async () => { await guard(async () => {
-					await post('/api/content/words', newWord);
-					newWord.word = '';
-					await loadContent();
-					contentLevel = 'list';
-					notice = 'Word added to the user layer.';
-				}); }}>Add word</button>
-				<button onclick={() => (contentLevel = 'list')}>Cancel</button>
-			</div>
-		</div>
-	{:else}
-		<p class="muted">Skills and words. Edits land in the user layer;
-			seed files stay untouched. Reload re-merges seed + overlay files.</p>
-		<div class="row">
-			<button onclick={async () => { await guard(async () => {
-				const r = await post('/api/content/reload', {});
-				notice = `Reloaded ${r.skills} skills, ${r.words} words.`;
-				await loadContent();
-			}); }}>Reload from files</button>
-			<a class="btn" href="/api/content/export">Export overlay CSV</a>
-		</div>
-		<h2>Skills</h2>
-		<table>
-			<thead><tr><th>Skill</th><th>Subject</th><th>Grade</th><th>Template</th><th>Prereqs</th></tr></thead>
-			<tbody>
-				{#each contentSkills as s}
-					<tr class="clickable" onclick={() => { detailSkillSlug = s.slug; contentLevel = 'skill'; }}>
-						<td>{s.name}</td><td>{s.subject}</td><td>{s.grade}</td>
-						<td>{s.template}</td><td>{s.prereqs.join(', ')}</td>
-					</tr>
-				{/each}
-			</tbody>
-		</table>
-		<div class="row" style="justify-content:space-between;align-items:center">
-			<h2>Words ({contentWords.length})</h2>
-			<button class="primary" onclick={() => (contentLevel = 'word-new')}>New word</button>
-		</div>
-		<p class="muted">{contentWords.slice(0, 60).map((w) => w.word).join(', ')}…</p>
-	{/if}
+	</div>
 
 {:else if view === 'settings' && adminData}
 	{@render teacherCrumbs([
@@ -3529,6 +4291,8 @@
 	}
 	.small { font-size: 0.88rem; }
 	.mono { font-family: var(--mono); font-size: 0.92em; word-break: break-all; }
+	.linklike { background: none; border: none; color: var(--accent, #f0a840); cursor: pointer; padding: 0; font: inherit; }
+	.preview-list li { margin-bottom: 1rem; }
 	.badge {
 		border: 1px solid #92400e; color: #fbbf24; border-radius: 999px;
 		padding: 0.1rem 0.55rem; font-size: 0.82rem; margin-left: 0.5rem;

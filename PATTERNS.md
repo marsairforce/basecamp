@@ -271,3 +271,29 @@ snapshotted on assignment rows as context.
   child dashboard, assign-a-set on student detail, database
   backend wizard, invite tables (creation lives in the
   add-person levels), student play flows untouched.
+
+## Content: templates, subjects, curriculum (2026-12-26)
+
+- Template = code (slug, name, version, activity type,
+  generator, typed parameter schema in `engine::templates`);
+  skill = data (template instance + curriculum metadata +
+  authored template version). UI forms generate from the
+  schema; server validates against it. Adding a skill is a
+  form, adding a template kind is code. Generator changes
+  bump the version; old skills keep working, flag
+  needs-review. Preview uses the student generator with
+  answers revealed. Full model: docs/CONTENT.md.
+- Subjects/strands are records, not hardcoded math/language;
+  Music is its own subject (Ontario: under The Arts). Kiosk,
+  filters, skill form derive from records. Daily plan
+  subjects are parent-chosen per-subject minute targets.
+  Grades/levels 1–12 everywhere.
+- Curriculum reference entries by jurisdiction (province
+  picker, Ontario seeded): distilled own-words bullets,
+  official links, unverified codes flagged honestly. Skills
+  link to entries. Teacher/parent read + preview,
+  content_admin/site_admin write, PIN none — middleware
+  enforced by method+path.
+- Skills table: sortable columns, default prerequisite-
+  topological flat order, foldable tree under primary
+  prerequisite (multi-parent skills appear once).

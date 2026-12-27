@@ -243,8 +243,12 @@ today a teacher is pre-created and granted in Janus.
 - **Skills, not grades.** Each skill node has a slug, subject/strand,
   Ontario expectation tag, nominal grade (parent/teacher views only),
   prerequisites, and an activity template. Seed content covers grades
-  1–4 Mathematics (Number + Financial Literacy) and Language
-  Foundations (sight words, word choice, matching, sentences).
+  1–4 Mathematics and Language Foundations, a grade 8→9 bridge
+  (MTH1W/ENG1W/SNC1W/AMI1O), and starter Science/Music skills.
+  Subjects are data (Content → Subjects; Music is its own subject),
+  templates are versioned code, and Content → Curriculum holds
+  distilled per-province reference entries with official links.
+  Full model: [docs/CONTENT.md](docs/CONTENT.md).
 - **Activity engine.** Template + parameters → fresh generated items:
   choice buttons, free-entry number, sight-word typing (hide-and-type,
   exact-case option), match-two-columns (tap-to-pair), number-line
@@ -254,7 +258,7 @@ today a teacher is pre-created and granted in Janus.
   (unseen → practising → shaky/solid), trail-marker badge at solid,
   prerequisite backfill offer when shaky.
 - **Daily plan.** Default 30 minutes total (15 math + 15 language),
-  parent-configurable toward 30 per subject. Credit is weighted:
+  parent-chosen plan subjects with per-subject minute targets. Credit is weighted:
   frontier work counts fully, solid repeats count 30% up to a daily
   cap — easy-farming stops counting. Gentle streak with a forgiven
   rest day.

@@ -66,16 +66,18 @@ fn verify_pin(pin: &str, hash: &str) -> bool {
 }
 
 async fn load_skills(pool: &Pool) -> Result<Vec<Skill>, sqlx::Error> {
-    let rows: Vec<(String, String, String, String, i64, String, String, String, String)> =
+    let rows: Vec<(String, String, String, String, i64, String, String, String, String, String)> =
         sqlx::query_as(
             "SELECT slug, name, subject, strand, grade, expectation, template, \
-             params_json, prereqs FROM skills WHERE deleted = 0 ORDER BY subject, grade, slug",
+             params_json, prereqs, template_version FROM skills \
+             WHERE deleted = 0 ORDER BY subject, grade, slug",
         ).fetch_all(pool).await?;
     Ok(rows.into_iter().map(|r| Skill {
         slug: r.0, name: r.1, subject: r.2, strand: r.3, grade: r.4,
         expectation: r.5, template: r.6,
         params: serde_json::from_str(&r.7).unwrap_or_default(),
         prereqs: r.8.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
+        template_version: r.9,
     }).collect())
 }
 
@@ -349,10 +351,19 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
         state_of(s) != "solid"
             && s.prereqs.iter().all(|p| mastery.get(p).map(|m| m == "solid").unwrap_or(false))
     }).collect();
-    // Today's plan: one frontier set per subject + a due review.
+    // Today's plan: one frontier set per parent-chosen plan
+    // subject + a due review. Balancing is per-subject credit
+    // targets, so >2 subjects needs no special case.
+    let plan_subjects = goal_subjects(&st.pool, student_id).await;
+    let subjects = load_subjects(&st.pool).await;
+    let subject_name = |slug: &str| subjects.iter()
+        .find(|x| x["slug"] == slug)
+        .map(|x| format!("{} {}", x["icon"].as_str().unwrap_or(""),
+            x["name"].as_str().unwrap_or(slug)))
+        .unwrap_or_else(|| slug.to_string());
     let mut plan: Vec<serde_json::Value> = Vec::new();
-    for subject in ["mathematics", "language"] {
-        if let Some(s) = frontier.iter().find(|s| s.subject == subject) {
+    for (subject, _) in &plan_subjects {
+        if let Some(s) = frontier.iter().find(|s| &s.subject == subject) {
             plan.push(serde_json::json!({
                 "skill": skill_json(s, true), "why": "next on your path",
                 "state": state_of(s),
@@ -437,6 +448,10 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
             "days_per_week": goals.2,
             "credit_math": credit_of("mathematics"),
             "credit_language": credit_of("language"),
+            "subjects": plan_subjects.iter().map(|(slug, minutes)| serde_json::json!({
+                "subject": slug, "label": subject_name(slug),
+                "minutes": minutes, "credit": credit_of(slug),
+            })).collect::<Vec<_>>(),
             "plan_done_today": plan_done == 1,
         },
     })))
@@ -610,18 +625,17 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         ).bind(t).bind(set_id).bind(recommendation_id).execute(&st.pool).await;
     }
 
-    // Daily plan completion: credit targets met in both subjects.
-    let goals: (i64, i64) = sqlx::query_as(
-        "SELECT minutes_math, minutes_language FROM goals WHERE student_id = $1",
-    ).bind(student_id).fetch_optional(&st.pool).await.ok().flatten().unwrap_or((15, 15));
+    // Daily plan completion: credit target met in every
+    // parent-chosen plan subject.
+    let plan_subjects = goal_subjects(&st.pool, student_id).await;
     let credit_rows: Vec<(String, f64)> = sqlx::query_as(
         "SELECT subject, CAST(COALESCE(SUM(credit_minutes), 0) AS DOUBLE PRECISION) FROM sets_completed \
          WHERE student_id = $1 AND day = $2 GROUP BY subject",
     ).bind(student_id).bind(auth::today()).fetch_all(&st.pool).await.unwrap_or_default();
     let credit_of = |subject: &str| credit_rows.iter()
         .find(|(s, _)| s == subject).map(|(_, v)| *v).unwrap_or(0.0);
-    let plan_met = credit_of("mathematics") >= goals.0 as f64
-        && credit_of("language") >= goals.1 as f64;
+    let plan_met = plan_subjects.iter()
+        .all(|(subject, minutes)| credit_of(subject) >= *minutes as f64);
     let mut plan_just_done = false;
     if plan_met {
         let inserted = sqlx::query(
@@ -940,9 +954,13 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
     });
     // Compact coverage by subject: state counts, not the menu.
     let mut coverage_summary: Vec<serde_json::Value> = Vec::new();
-    for subject in ["mathematics", "language"] {
+    let mut subject_slugs: Vec<String> = Vec::new();
+    for s in &skills {
+        if !subject_slugs.contains(&s.subject) { subject_slugs.push(s.subject.clone()); }
+    }
+    for subject in &subject_slugs {
         let in_subject: Vec<&Skill> = skills.iter()
-            .filter(|s| s.subject == subject).collect();
+            .filter(|s| &s.subject == subject).collect();
         let count_state = |want: &str| in_subject.iter()
             .filter(|s| mastery.get(&s.slug).map(|m| m.as_str())
                 .unwrap_or("unseen") == want).count();
@@ -993,9 +1011,12 @@ async fn parent_children(State(st): State<AppState>, Extension(user): Extension<
 #[derive(Deserialize)]
 struct GoalsReq {
     student_id: i64,
-    minutes_math: i64,
-    minutes_language: i64,
+    #[serde(default)] minutes_math: i64,
+    #[serde(default)] minutes_language: i64,
     days_per_week: i64,
+    /// Parent-chosen plan subjects: slug -> minutes. When
+    /// present it replaces the plan subject set (0 = drop).
+    #[serde(default)] subjects: Option<HashMap<String, i64>>,
 }
 
 async fn parent_goals(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
@@ -1465,30 +1486,569 @@ async fn skills_list(State(st): State<AppState>, Extension(user): Extension<Curr
     })))
 }
 
-// ---------- content admin / site admin (minimal screens) ----------
+// ---------- content: skills, words, templates ----------
+//
+// Access (auth::classify): teacher/parent read + preview,
+// content_admin/site_admin write, student/PIN none. A skill is
+// data (template instance + curriculum metadata); templates
+// are code (engine::templates registry). See docs/CONTENT.md.
+
+fn content_skill_json(s: &Skill, all: &[Skill]) -> serde_json::Value {
+    let mut v = skill_json(s, false);
+    let dependents: Vec<&str> = all.iter()
+        .filter(|x| x.prereqs.iter().any(|p| p == &s.slug))
+        .map(|x| x.slug.as_str()).collect();
+    let def = engine::template_for(&s.template, &s.params);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("dependents".into(), serde_json::json!(dependents));
+        o.insert("template_id".into(),
+            serde_json::json!(def.as_ref().map(|d| d.id).unwrap_or("")));
+        o.insert("template_label".into(),
+            serde_json::json!(def.as_ref().map(|d| d.label).unwrap_or("Unknown template")));
+        o.insert("template_version".into(), serde_json::json!(s.template_version));
+        o.insert("template_current_version".into(),
+            serde_json::json!(def.as_ref().map(|d| d.version).unwrap_or("")));
+        // Authored against an older (or unknown) template
+        // version: keep working, flag for human review.
+        o.insert("needs_review".into(), serde_json::json!(
+            def.map(|d| d.version != s.template_version).unwrap_or(true)));
+    }
+    v
+}
+
+async fn content_skills(State(st): State<AppState>) -> ApiResult {
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    let links: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT skill_slug, entry_id FROM skill_curriculum")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "skills": skills.iter().map(|s| {
+            let mut v = content_skill_json(s, &skills);
+            v["curriculum_ids"] = serde_json::json!(links.iter()
+                .filter(|l| l.0 == s.slug).map(|l| l.1).collect::<Vec<_>>());
+            v
+        }).collect::<Vec<_>>()
+    })))
+}
+
+async fn content_templates(State(st): State<AppState>) -> ApiResult {
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    let templates: Vec<serde_json::Value> = engine::templates().into_iter().map(|def| {
+        let using: Vec<serde_json::Value> = skills.iter()
+            .filter(|s| engine::template_for(&s.template, &s.params)
+                .map(|d| d.id) == Some(def.id))
+            .map(|s| serde_json::json!({ "slug": s.slug, "name": s.name, "template_version": s.template_version }))
+            .collect();
+        let mut v = serde_json::to_value(&def).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("skill_count".into(), serde_json::json!(using.len()));
+            let mut per_version = serde_json::Map::new();
+            for u in &using {
+                let v = u["template_version"].as_str().unwrap_or("").to_string();
+                let n = per_version.get(&v).and_then(|x| x.as_i64()).unwrap_or(0);
+                per_version.insert(v, serde_json::json!(n + 1));
+            }
+            o.insert("skills_by_version".into(), serde_json::Value::Object(per_version));
+            o.insert("skills".into(), serde_json::json!(using));
+        }
+        v
+    }).collect();
+    Ok(Json(serde_json::json!({ "templates": templates })))
+}
 
 #[derive(Deserialize)]
-struct SkillEdit {
+struct SkillWrite {
+    #[serde(default)] slug: String,
     name: String,
-    template: String,
-    params_json: String,
+    subject: String,
+    strand: String,
+    grade: i64,
+    #[serde(default)] expectation: String,
+    template: String, // activity kind
+    params: serde_json::Value,
+    #[serde(default)] prereqs: Vec<String>,
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() { out.push(c.to_ascii_lowercase()); }
+        else if !out.ends_with('-') && !out.is_empty() { out.push('-'); }
+    }
+    out.trim_matches('-').chars().take(60).collect()
+}
+
+async fn validate_skill_write(st: &AppState, slug: &str, body: &SkillWrite)
+    -> Result<(serde_json::Value, String), (StatusCode, Json<serde_json::Value>)>
+{
+    if body.name.trim().is_empty() || body.subject.trim().is_empty()
+        || body.strand.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name, subject and strand are required"));
+    }
+    if !(1..=12).contains(&body.grade) {
+        return Err(err(StatusCode::BAD_REQUEST, "nominal grade must be 1–12"));
+    }
+    let params = engine::validate_params(&body.template, &body.params)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, &e))?;
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    let known: std::collections::HashSet<&str> =
+        skills.iter().map(|s| s.slug.as_str()).collect();
+    for pre in &body.prereqs {
+        if pre == slug {
+            return Err(err(StatusCode::BAD_REQUEST, "a skill cannot require itself"));
+        }
+        if !known.contains(pre.as_str()) {
+            return Err(err(StatusCode::BAD_REQUEST,
+                &format!("unknown prerequisite '{pre}'")));
+        }
+    }
+    let graph: HashMap<String, Vec<String>> = skills.iter()
+        .map(|s| (s.slug.clone(), s.prereqs.clone())).collect();
+    if engine::prereq_cycle(slug, &body.prereqs, &graph) {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "those prerequisites would create a cycle"));
+    }
+    let version = engine::template_for(&body.template, &params)
+        .map(|d| d.version.to_string()).unwrap_or_else(|| "1.0.0".into());
+    Ok((params, version))
+}
+
+async fn content_skill_create(State(st): State<AppState>,
+    Json(body): Json<SkillWrite>) -> ApiResult
+{
+    let slug = if body.slug.trim().is_empty() {
+        slugify(&body.name)
+    } else { slugify(&body.slug) };
+    if slug.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "give the skill a name or slug"));
+    }
+    let (params, version) = validate_skill_write(&st, &slug, &body).await?;
+    let n = sqlx::query(
+        "INSERT INTO skills (slug, name, subject, strand, grade, expectation, \
+         template, params_json, prereqs, source, deleted, template_version) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'user', 0, $10) \
+         ON CONFLICT(slug) DO NOTHING",
+    ).bind(&slug).bind(body.name.trim()).bind(body.subject.trim())
+    .bind(body.strand.trim()).bind(body.grade).bind(body.expectation.trim())
+    .bind(&body.template).bind(params.to_string())
+    .bind(body.prereqs.join(",")).bind(&version)
+    .execute(&st.pool).await.map_err(db_err)?;
+    if n.rows_affected() == 0 {
+        return Err(err(StatusCode::CONFLICT,
+            &format!("slug '{slug}' already exists (or was deleted in the overlay)")));
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "slug": slug })))
 }
 
 async fn content_skill_update(State(st): State<AppState>, Path(slug): Path<String>,
-    Json(body): Json<SkillEdit>) -> ApiResult
+    Json(body): Json<SkillWrite>) -> ApiResult
 {
-    // Validate params JSON before storing it.
-    let _: serde_json::Value = serde_json::from_str(&body.params_json)
-        .map_err(|_| err(StatusCode::BAD_REQUEST, "params_json is not valid JSON"))?;
+    let (params, version) = validate_skill_write(&st, &slug, &body).await?;
     let n = sqlx::query(
-        "UPDATE skills SET name = $1, template = $2, params_json = $3, source = 'user' \
-         WHERE slug = $4",
-    ).bind(&body.name).bind(&body.template).bind(&body.params_json).bind(&slug)
+        "UPDATE skills SET name = $1, subject = $2, strand = $3, grade = $4, \
+         expectation = $5, template = $6, params_json = $7, prereqs = $8, \
+         source = 'user', template_version = $9 WHERE slug = $10 AND deleted = 0",
+    ).bind(body.name.trim()).bind(body.subject.trim()).bind(body.strand.trim())
+    .bind(body.grade).bind(body.expectation.trim()).bind(&body.template)
+    .bind(params.to_string()).bind(body.prereqs.join(",")).bind(&version).bind(&slug)
     .execute(&st.pool).await.map_err(db_err)?;
     if n.rows_affected() == 0 {
         return Err(err(StatusCode::NOT_FOUND, "no such skill"));
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({ "ok": true, "slug": slug })))
+}
+
+#[derive(Deserialize)]
+struct PreviewReq { #[serde(default)] count: Option<usize> }
+
+/// Adult preview: same generator students get, answers shown.
+/// Also serves Templates-tab examples via a synthetic skill.
+async fn content_skill_preview(State(st): State<AppState>, Path(slug): Path<String>,
+    Json(body): Json<PreviewReq>) -> ApiResult
+{
+    let skills = load_skills(&st.pool).await.map_err(db_err)?;
+    let skill = skills.iter().find(|s| s.slug == slug)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such skill"))?;
+    let words = load_words(&st.pool).await;
+    let count = body.count.unwrap_or(10).clamp(1, 30);
+    Ok(Json(serde_json::json!({
+        "skill": content_skill_json(skill, &skills),
+        "items": engine::preview(&st.secret, skill, count, &words),
+    })))
+}
+
+async fn content_template_preview(State(st): State<AppState>, Path(id): Path<String>,
+    Json(body): Json<PreviewReq>) -> ApiResult
+{
+    let def = engine::templates().into_iter().find(|t| t.id == id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such template"))?;
+    let mut params = serde_json::Map::new();
+    if !def.op.is_empty() { params.insert("op".into(), serde_json::json!(def.op)); }
+    let params = engine::validate_params(def.activity,
+        &serde_json::Value::Object(params))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    let skill = Skill {
+        slug: format!("preview-{}", def.id), name: def.label.into(),
+        subject: def.subject_hint.into(), strand: String::new(), grade: 1,
+        expectation: String::new(), template: def.activity.into(),
+        template_version: def.version.into(), params, prereqs: vec![],
+    };
+    let words = load_words(&st.pool).await;
+    let count = body.count.unwrap_or(5).clamp(1, 30);
+    Ok(Json(serde_json::json!({
+        "template": def.id,
+        "items": engine::preview(&st.secret, &skill, count, &words),
+    })))
+}
+
+
+/// Ontario subjects + strands, seeded at startup idempotently
+/// (not in the migration: wizard targets must stay empty).
+/// Existing records are never overwritten — content_admin edits win.
+async fn ensure_subjects(pool: &Pool) {
+    const SUBJECTS: &[(&str, &str, &str, &str, i64)] = &[
+        ("mathematics", "Mathematics", "🔢", "Number, algebra, data, spatial sense, financial literacy.", 1),
+        ("language", "Language", "📚", "Foundations, comprehension, composition.", 2),
+        ("science", "Science and Technology", "🔬", "Life systems, matter and energy, structures, Earth and space.", 3),
+        ("social-studies", "Social Studies", "🌎", "Heritage, identity, people and environments.", 4),
+        ("health-pe", "Health and Physical Education", "🏃", "Movement, healthy living, social-emotional learning.", 5),
+        ("arts", "The Arts", "🎨", "Dance, drama, media arts, music, visual arts.", 6),
+        ("music", "Music", "🎵", "Own subject here (Ontario files music under The Arts) — note names, rhythm, listening.", 7),
+    ];
+    const STRANDS: &[(&str, &str)] = &[
+        ("mathematics", "A. Social-Emotional Learning"),
+        ("mathematics", "B. Number"),
+        ("mathematics", "C. Algebra"),
+        ("mathematics", "D. Data"),
+        ("mathematics", "E. Spatial Sense"),
+        ("mathematics", "F. Financial Literacy"),
+        ("language", "A. Literacy Connections"),
+        ("language", "B. Foundations of Language"),
+        ("language", "C. Comprehension"),
+        ("language", "D. Composition"),
+        ("science", "A. STEM Skills"),
+        ("science", "B. Life Systems"),
+        ("science", "C. Matter and Energy"),
+        ("science", "D. Structures and Mechanisms"),
+        ("science", "E. Earth and Space Systems"),
+        ("social-studies", "A. Heritage and Identity"),
+        ("social-studies", "B. People and Environments"),
+        ("health-pe", "A. Social-Emotional Learning"),
+        ("health-pe", "B. Active Living"),
+        ("health-pe", "C. Movement Competence"),
+        ("health-pe", "D. Healthy Living"),
+        ("arts", "Dance"),
+        ("arts", "Drama"),
+        ("arts", "Media Arts"),
+        ("arts", "Music"),
+        ("arts", "Visual Arts"),
+        ("music", "Elements of Music"),
+        ("music", "Reading Notation"),
+        ("music", "Rhythm"),
+    ];
+    for (slug, name, icon, desc, sort) in SUBJECTS {
+        let _ = sqlx::query(
+            "INSERT INTO subjects (slug, name, icon, description, sort) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT(slug) DO NOTHING",
+        ).bind(slug).bind(name).bind(icon).bind(desc).bind(sort)
+        .execute(pool).await;
+    }
+    for (i, (subject, name)) in STRANDS.iter().enumerate() {
+        let _ = sqlx::query(
+            "INSERT INTO strands (subject_slug, name, sort) VALUES ($1, $2, $3) \
+             ON CONFLICT(subject_slug, name) DO NOTHING",
+        ).bind(subject).bind(name).bind(i as i64).execute(pool).await;
+    }
+}
+
+
+/// Distilled curriculum reference seed (own words, never copied
+/// curriculum text), Ontario first; jurisdiction is a field so
+/// other provinces slot in. Codes marked unverified where we
+/// have not checked them against the official document.
+async fn ensure_curriculum(pool: &Pool) {
+    // (subject, grade_min, grade_max, strand, code, title, bullets, url, verified)
+    const ENTRIES: &[(&str, i64, i64, &str, &str, &str, &str, &str, i64)] = &[
+        ("mathematics", 1, 8, "B. Number", "B1/B2", "Number sense and operations (Grades 1–8)",
+         "• Counting, comparing and representing whole numbers grows in range each year\n• Addition/subtraction facts are expected solid by about Grade 3\n• Multiplication/division facts by about Grade 5; Grade 4 reaches 10×10 and numbers to 10,000\n• Fractions start as parts of a whole and become operations later",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-mathematics/context/the-strands-in-the-mathematics-curriculum", 1),
+        ("mathematics", 1, 8, "F. Financial Literacy", "F1", "Money concepts (Grades 1–8)",
+         "• Coin and bill values, making amounts and change\n• Later years: budgets, interest, financial decisions",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-mathematics", 0),
+        ("mathematics", 9, 9, "B. Number (MTH1W)", "B1", "MTH1W number (Grade 9 de-streamed)",
+         "• Integers, rational numbers and powers with fluency\n• Percentages, rates and proportional reasoning in context\n• Code/strand detail unverified — check the official MTH1W document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-mathematics/courses/mth1w", 0),
+        ("mathematics", 9, 9, "C. Algebra (MTH1W)", "C1/C2", "MTH1W algebra and linear relations",
+         "• Algebraic expressions, equations and inequalities\n• Linear relations: tables, graphs, equations, slope and intercept\n• Code/strand detail unverified — check the official MTH1W document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-mathematics/courses/mth1w", 0),
+        ("language", 1, 8, "B. Foundations of Language", "B2/B3", "Language foundations (Grades 1–8)",
+         "• Letter sounds, phonics and word recognition build toward fluent reading\n• Sight words and vocabulary grow by level\n• Grammar and conventions support writing",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-language/grades/grade-4/strands", 1),
+        ("language", 9, 9, "B. Foundations of Language (ENG1W)", "B3", "ENG1W vocabulary and comprehension",
+         "• Academic vocabulary across subjects\n• Reading strategies: infer, justify with evidence\n• Code/strand detail unverified — check the official ENG1W document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-english", 0),
+        ("science", 1, 8, "B. Life Systems", "B1", "Life systems (Grades 1–8)",
+         "• Needs and characteristics of living things\n• Habitats, ecosystems, cells and body systems by year\n• Strand detail unverified — check the official document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-science-and-technology", 0),
+        ("science", 1, 8, "C. Matter and Energy", "C1", "Matter and energy (Grades 1–8)",
+         "• Properties of materials, states of matter, changes\n• Energy forms, conservation and devices in later years\n• Strand detail unverified — check the official document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-science-and-technology", 0),
+        ("science", 9, 9, "A. STEM Skills (SNC1W)", "A1", "SNC1W scientific investigation",
+         "• Hypothesis, variables, fair tests, evidence-based conclusions\n• Code/strand detail unverified — check the official SNC1W document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-science", 0),
+        ("music", 1, 8, "Elements of Music", "", "Music elements (The Arts, Grades 1–8)",
+         "• Pitch, rhythm/duration, dynamics, timbre, texture, form\n• Reading notation grows from simple patterns upward\n• Ontario files music under The Arts; Basecamp keeps it a subject",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/elementary-arts", 0),
+        ("music", 9, 9, "Elements of Music (AMI1O)", "", "AMI1O music (Grade 9)",
+         "• Creating, performing and responding with the elements of music\n• Notation, terminology and listening analysis\n• Code detail unverified — check the official document",
+         "https://www.dcp.edu.gov.on.ca/en/curriculum/secondary-arts", 0),
+    ];
+    for (subject, gmin, gmax, strand, code, title, bullets, url, verified) in ENTRIES {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM curriculum_entries \
+             WHERE jurisdiction = 'Ontario' AND subject = $1 AND title = $2",
+        ).bind(subject).bind(title).fetch_one(pool).await.unwrap_or(0);
+        if exists == 0 {
+            let _ = sqlx::query(
+                "INSERT INTO curriculum_entries (jurisdiction, subject, grade_min, \
+                 grade_max, strand, code, title, bullets, source_url, source_verified) \
+                 VALUES ('Ontario', $1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            ).bind(subject).bind(gmin).bind(gmax).bind(strand).bind(code)
+            .bind(title).bind(bullets).bind(url).bind(verified)
+            .execute(pool).await;
+        }
+    }
+    // Link seeded skills to entries by subject+strand family.
+    let entries: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT id, subject, strand FROM curriculum_entries")
+        .fetch_all(pool).await.unwrap_or_default();
+    let skills = load_skills(pool).await.unwrap_or_default();
+    for skill in &skills {
+        let strand_head = skill.strand.split(" (").next().unwrap_or("");
+        if let Some((id, _, _)) = entries.iter().find(|(_, subj, strand)| {
+            subj == &skill.subject
+                && strand.split(" (").next().unwrap_or("") == strand_head
+        }) {
+            let _ = sqlx::query(
+                "INSERT INTO skill_curriculum (skill_slug, entry_id) VALUES ($1, $2) \
+                 ON CONFLICT(skill_slug, entry_id) DO NOTHING",
+            ).bind(&skill.slug).bind(id).execute(pool).await;
+        }
+    }
+}
+
+async fn load_subjects(pool: &Pool) -> Vec<serde_json::Value> {
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT slug, name, icon, description, sort FROM subjects ORDER BY sort, name",
+    ).fetch_all(pool).await.unwrap_or_default();
+    let strands: Vec<(String, String)> = sqlx::query_as(
+        "SELECT subject_slug, name FROM strands ORDER BY sort, name",
+    ).fetch_all(pool).await.unwrap_or_default();
+    let skills = load_skills(pool).await.unwrap_or_default();
+    rows.into_iter().map(|r| serde_json::json!({
+        "slug": r.0, "name": r.1, "icon": r.2, "description": r.3, "sort": r.4,
+        "strands": strands.iter().filter(|x| x.0 == r.0)
+            .map(|x| x.1.clone()).collect::<Vec<_>>(),
+        "skill_count": skills.iter().filter(|s| s.subject == r.0).count(),
+    })).collect()
+}
+
+async fn content_subjects(State(st): State<AppState>) -> ApiResult {
+    Ok(Json(serde_json::json!({ "subjects": load_subjects(&st.pool).await })))
+}
+
+async fn kiosk_subjects(State(st): State<AppState>) -> ApiResult {
+    // Public: subject names/icons only, for the kiosk picker.
+    let subjects: Vec<serde_json::Value> = load_subjects(&st.pool).await
+        .into_iter().filter(|s| s["skill_count"].as_i64().unwrap_or(0) > 0)
+        .map(|s| serde_json::json!({
+            "slug": s["slug"], "name": s["name"], "icon": s["icon"] }))
+        .collect();
+    Ok(Json(serde_json::json!({ "subjects": subjects })))
+}
+
+#[derive(Deserialize)]
+struct SubjectWrite {
+    #[serde(default)] slug: String,
+    name: String,
+    #[serde(default)] icon: String,
+    #[serde(default)] description: String,
+    #[serde(default)] sort: i64,
+    #[serde(default)] strands: Vec<String>,
+}
+
+async fn write_strands(st: &AppState, slug: &str, strands: &[String])
+    -> Result<(), (StatusCode, Json<serde_json::Value>)>
+{
+    sqlx::query("DELETE FROM strands WHERE subject_slug = $1")
+        .bind(slug).execute(&st.pool).await.map_err(db_err)?;
+    for (i, name) in strands.iter().map(|x| x.trim()).filter(|x| !x.is_empty()).enumerate() {
+        sqlx::query("INSERT INTO strands (subject_slug, name, sort) VALUES ($1, $2, $3) \
+                     ON CONFLICT(subject_slug, name) DO UPDATE SET sort = excluded.sort")
+            .bind(slug).bind(name).bind(i as i64)
+            .execute(&st.pool).await.map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn content_subject_create(State(st): State<AppState>,
+    Json(body): Json<SubjectWrite>) -> ApiResult
+{
+    let slug = if body.slug.trim().is_empty() { slugify(&body.name) }
+        else { slugify(&body.slug) };
+    if slug.is_empty() || body.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    let n = sqlx::query(
+        "INSERT INTO subjects (slug, name, icon, description, sort) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT(slug) DO NOTHING",
+    ).bind(&slug).bind(body.name.trim()).bind(body.icon.trim())
+    .bind(body.description.trim()).bind(body.sort)
+    .execute(&st.pool).await.map_err(db_err)?;
+    if n.rows_affected() == 0 {
+        return Err(err(StatusCode::CONFLICT, &format!("subject '{slug}' exists")));
+    }
+    write_strands(&st, &slug, &body.strands).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "slug": slug })))
+}
+
+async fn content_subject_update(State(st): State<AppState>, Path(slug): Path<String>,
+    Json(body): Json<SubjectWrite>) -> ApiResult
+{
+    if body.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    let n = sqlx::query(
+        "UPDATE subjects SET name = $1, icon = $2, description = $3, sort = $4 \
+         WHERE slug = $5",
+    ).bind(body.name.trim()).bind(body.icon.trim())
+    .bind(body.description.trim()).bind(body.sort).bind(&slug)
+    .execute(&st.pool).await.map_err(db_err)?;
+    if n.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "no such subject"));
+    }
+    write_strands(&st, &slug, &body.strands).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "slug": slug })))
+}
+
+/// Parent-chosen plan subjects for a student (slug, minutes),
+/// defaulting to mathematics + language 15 each.
+async fn goal_subjects(pool: &Pool, student_id: i64) -> Vec<(String, i64)> {
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT subject, minutes FROM goal_subjects \
+         WHERE student_id = $1 AND minutes > 0 ORDER BY subject",
+    ).bind(student_id).fetch_all(pool).await.unwrap_or_default();
+    if rows.is_empty() {
+        vec![("mathematics".into(), 15), ("language".into(), 15)]
+    } else { rows }
+}
+
+async fn content_curriculum(State(st): State<AppState>) -> ApiResult {
+    let rows: Vec<(i64, String, String, i64, i64, String, String, String, String, String, i64)> =
+        sqlx::query_as(
+            "SELECT id, jurisdiction, subject, grade_min, grade_max, strand, code, \
+             title, bullets, source_url, source_verified FROM curriculum_entries \
+             ORDER BY jurisdiction, subject, grade_min, strand, title",
+        ).fetch_all(&st.pool).await.unwrap_or_default();
+    let links: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT skill_slug, entry_id FROM skill_curriculum")
+        .fetch_all(&st.pool).await.unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "entries": rows.iter().map(|r| serde_json::json!({
+            "id": r.0, "jurisdiction": r.1, "subject": r.2,
+            "grade_min": r.3, "grade_max": r.4, "strand": r.5, "code": r.6,
+            "title": r.7, "bullets": r.8, "source_url": r.9,
+            "source_verified": r.10 == 1,
+            "skills": links.iter().filter(|l| l.1 == r.0)
+                .map(|l| l.0.clone()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CurriculumWrite {
+    #[serde(default = "default_jurisdiction")] jurisdiction: String,
+    subject: String,
+    grade_min: i64,
+    grade_max: i64,
+    #[serde(default)] strand: String,
+    #[serde(default)] code: String,
+    title: String,
+    #[serde(default)] bullets: String,
+    #[serde(default)] source_url: String,
+    #[serde(default)] source_verified: bool,
+    #[serde(default)] skills: Vec<String>,
+}
+fn default_jurisdiction() -> String { "Ontario".into() }
+
+fn validate_curriculum(body: &CurriculumWrite)
+    -> Result<(), (StatusCode, Json<serde_json::Value>)>
+{
+    if body.title.trim().is_empty() || body.subject.trim().is_empty()
+        || body.jurisdiction.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST,
+            "jurisdiction, subject and title are required"));
+    }
+    if !(1..=12).contains(&body.grade_min) || !(1..=12).contains(&body.grade_max)
+        || body.grade_max < body.grade_min {
+        return Err(err(StatusCode::BAD_REQUEST, "grade range must be within 1–12"));
+    }
+    if !body.source_url.is_empty()
+        && !body.source_url.starts_with("https://")
+        && !body.source_url.starts_with("http://") {
+        return Err(err(StatusCode::BAD_REQUEST, "source link must be http(s)"));
+    }
+    Ok(())
+}
+
+async fn write_curriculum_links(st: &AppState, entry_id: i64, skills: &[String])
+    -> Result<(), (StatusCode, Json<serde_json::Value>)>
+{
+    sqlx::query("DELETE FROM skill_curriculum WHERE entry_id = $1")
+        .bind(entry_id).execute(&st.pool).await.map_err(db_err)?;
+    for slug in skills {
+        sqlx::query("INSERT INTO skill_curriculum (skill_slug, entry_id) \
+                     VALUES ($1, $2) ON CONFLICT(skill_slug, entry_id) DO NOTHING")
+            .bind(slug).bind(entry_id).execute(&st.pool).await.map_err(db_err)?;
+    }
+    Ok(())
+}
+
+async fn content_curriculum_create(State(st): State<AppState>,
+    Json(body): Json<CurriculumWrite>) -> ApiResult
+{
+    validate_curriculum(&body)?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO curriculum_entries (jurisdiction, subject, grade_min, grade_max, \
+         strand, code, title, bullets, source_url, source_verified) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+    ).bind(body.jurisdiction.trim()).bind(body.subject.trim())
+    .bind(body.grade_min).bind(body.grade_max).bind(body.strand.trim())
+    .bind(body.code.trim()).bind(body.title.trim()).bind(body.bullets.trim())
+    .bind(body.source_url.trim()).bind(if body.source_verified { 1 } else { 0 })
+    .fetch_one(&st.pool).await.map_err(db_err)?;
+    write_curriculum_links(&st, id, &body.skills).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
+}
+
+async fn content_curriculum_update(State(st): State<AppState>, Path(id): Path<i64>,
+    Json(body): Json<CurriculumWrite>) -> ApiResult
+{
+    validate_curriculum(&body)?;
+    let n = sqlx::query(
+        "UPDATE curriculum_entries SET jurisdiction = $1, subject = $2, \
+         grade_min = $3, grade_max = $4, strand = $5, code = $6, title = $7, \
+         bullets = $8, source_url = $9, source_verified = $10 WHERE id = $11",
+    ).bind(body.jurisdiction.trim()).bind(body.subject.trim())
+    .bind(body.grade_min).bind(body.grade_max).bind(body.strand.trim())
+    .bind(body.code.trim()).bind(body.title.trim()).bind(body.bullets.trim())
+    .bind(body.source_url.trim()).bind(if body.source_verified { 1 } else { 0 })
+    .bind(id).execute(&st.pool).await.map_err(db_err)?;
+    if n.rows_affected() == 0 {
+        return Err(err(StatusCode::NOT_FOUND, "no such curriculum entry"));
+    }
+    write_curriculum_links(&st, id, &body.skills).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
 
 async fn content_words(State(st): State<AppState>) -> ApiResult {
@@ -1507,11 +2067,14 @@ async fn content_words(State(st): State<AppState>) -> ApiResult {
 struct WordAdd { word: String, level: i64, kind: Option<String>, hint: Option<String> }
 
 async fn content_word_add(State(st): State<AppState>, Json(body): Json<WordAdd>) -> ApiResult {
+    if body.word.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "word is required"));
+    }
     sqlx::query(
         "INSERT INTO words (word, level, kind, hint, source, deleted) VALUES ($1, $2, $3, $4, 'user', 0) \
          ON CONFLICT(word) DO UPDATE SET level = excluded.level, kind = excluded.kind, \
          hint = excluded.hint, source = 'user', deleted = 0",
-    ).bind(body.word.trim().to_lowercase()).bind(body.level.clamp(1, 9))
+    ).bind(body.word.trim().to_lowercase()).bind(body.level.clamp(1, 12))
     .bind(body.kind.unwrap_or_else(|| "sight".into()))
     .bind(body.hint.unwrap_or_default())
     .execute(&st.pool).await.map_err(db_err)?;
@@ -1783,6 +2346,8 @@ async fn main() -> anyhow::Result<()> {
     // First run only, either backend: seed + overlay into an empty
     // database; later boots never reload over live data.
     seed::seed_if_empty(&pool).await?;
+    ensure_subjects(&pool).await;
+    ensure_curriculum(&pool).await;
     // School years: seed 2026-2027 once (startup, not migration,
     // so backend-wizard targets stay empty) and adopt any
     // pre-year classrooms into it.
@@ -1838,6 +2403,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/health", get(health))
         .route("/api/kiosk/skills", get(kiosk_skills))
+        .route("/api/kiosk/subjects", get(kiosk_subjects))
         .route("/api/kiosk/start", post(kiosk_start))
         .route("/api/answer", post(answer))
         .route("/api/profiles/picker", get(picker))
@@ -1871,7 +2437,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/teacher/students/{id}", put(people::update_student_profile))
         .route("/api/teacher/unlinked-students", get(unlinked_students))
         .route("/api/teacher/reset-pin", post(teacher_reset_pin))
+        .route("/api/content/skills", get(content_skills).post(content_skill_create))
         .route("/api/content/skills/{slug}", put(content_skill_update))
+        .route("/api/content/skills/{slug}/preview", post(content_skill_preview))
+        .route("/api/content/templates", get(content_templates))
+        .route("/api/content/templates/{id}/preview", post(content_template_preview))
+        .route("/api/content/subjects", get(content_subjects).post(content_subject_create))
+        .route("/api/content/subjects/{slug}", put(content_subject_update))
+        .route("/api/content/curriculum", get(content_curriculum).post(content_curriculum_create))
+        .route("/api/content/curriculum/{id}", put(content_curriculum_update))
         .route("/api/content/words", get(content_words).post(content_word_add))
         .route("/api/content/reload", post(content_reload))
         .route("/api/content/export", get(content_export))
