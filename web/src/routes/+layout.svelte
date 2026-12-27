@@ -139,7 +139,13 @@
 	}
 	.brand { font-weight: 800; font-size: 1.15rem; color: var(--text); }
 	.spacer { flex: 1; }
-	main { max-width: 1100px; margin: 0 auto; padding: 1.1rem; }
+	/* Wide enough for admin/content tables on desktop and TV;
+	   the student player keeps its own narrower reading column. */
+	main {
+		max-width: 1400px;
+		margin: 0 auto;
+		padding: clamp(0.85rem, 2vw, 1.4rem);
+	}
 	footer { text-align: center; padding: 1.5rem 1rem 2rem; font-size: 0.9rem; }
 	.user-menu { position: relative; }
 	.dropdown {
@@ -154,5 +160,5 @@
 		background: var(--accent); color: #451a03; border-radius: 999px;
 		padding: 0 0.4rem; font-weight: 700; margin-left: 0.25rem;
 	}
-	.notes { max-width: 1100px; margin: 0.8rem auto 0; }
+	.notes { max-width: 1400px; margin: 0.8rem auto 0; }
 </style>
