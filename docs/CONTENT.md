@@ -152,7 +152,10 @@ sentence (capitalization, end mark, commas,
 apostrophes), tap where the comma goes; seeded 1-6.
 
 Map template kinds (v1.0.0, simplified own-shape Canada SVG,
-no external tiles): `map-pin` (place a pin on a province,
+no external tiles — hand-drawn recognizable outline with the
+Hudson Bay bite, Arctic islands, distinct Atlantic provinces
+with PEI visible, Great Lakes hint; place coordinates and
+region polygons share one map space): `map-pin` (place a pin on a province,
 capital, city or water; distance-tolerance scoring, list
 fallback for keyboard), `map-label` (drag or tap-label-then-
 region for provinces/capitals, scored per label), and
@@ -160,8 +163,14 @@ region for provinces/capitals, scored per label), and
 Shield, Cordillera, Great Lakes-St. Lawrence Lowlands,
 Appalachians, Arctic Lowlands, Innuitian Mountains - to
 fill them with colour; big targets, satisfying fills, not
-the worksheet of dread). Future templates: timeline drag,
-source-analysis with documents.
+the worksheet of dread). `compass` (which direction is one
+Canadian city from another: cardinal N/E/S/W, intercardinal
+NE/SE/SW/NW with compass-rose figure, or hemisphere /
+equator / prime-meridian questions) and `latlong` (read
+coordinates off the lat/long grid drawn on the Canada map,
+or place a pin at a given lat/long; approximate by design,
+Canada is °N/°W) seeded grades 3-9. Future templates:
+timeline drag, source-analysis with documents.
 
 Geometry is a template family, not text shoehorned into
 choice: `geometry-shape` (drawn SVG shape; name / sides /

@@ -132,3 +132,9 @@ email-actions-4,Driving the inbox,computer-studies,Digital Literacy,4,Open archi
 email-safety-6,Fake inbox: tricky mail,computer-studies,Digital Literacy,6,Classify tricky phishing scam spam sender domain urgency,email-safety,"{""level"":3,""mode"":""classify""}",email-actions-4
 email-safety-9,Fake inbox: subtle fakes,computer-studies,Digital Literacy,9,Classify subtle phishing impersonation fake cheque gift cards,email-safety,"{""level"":4,""mode"":""classify""}",email-safety-6
 email-reply-9,Email reply fluency,computer-studies,Digital Literacy,9,Reply with computed answers percentages multi-step,email-safety,"{""level"":4,""mode"":""reply""}",email-reply-3
+compass-cardinal-3,Compass directions north south east west,social-studies,B. People and Environments,3,Cardinal directions between places,compass,"{""mode"":""cardinal""}",social-map-words-2
+hemisphere-4,Hemispheres equator and prime meridian,social-studies,B. People and Environments,4,Hemisphere equator prime meridian latitude longitude,compass,"{""mode"":""hemisphere""}",compass-cardinal-3
+compass-intercardinal-5,Compass intercardinal NE SE SW NW,social-studies,B. People and Environments,5,Intercardinal directions between Canadian cities,compass,"{""mode"":""intercardinal""}",compass-cardinal-3
+latlong-read-6,Read latitude and longitude,social-studies,B. People and Environments,6,Read coordinates on Canada map grid,latlong,"{""mode"":""read""}",hemisphere-4
+latlong-pin-7,Pin a place by latitude and longitude,social-studies,B. People and Environments,7,Place pin at given lat long approximate,latlong,"{""mode"":""pin"",""tolerance"":110}",latlong-read-6
+latlong-pin-9,Latitude longitude fluency,social-studies,B. People and Environments,9,Pin lat long tighter tolerance,latlong,"{""mode"":""pin"",""tolerance"":70}",latlong-pin-7
