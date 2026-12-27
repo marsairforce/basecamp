@@ -240,3 +240,17 @@ snapshotted on assignment rows as context.
 - Table headers and row cells are one contract — adding a
   column means adding its cell in the same commit (teacher
   classroom list shipped 7 headers over 5 cells once).
+
+## Board/school tombstone fields (2026-12-26)
+
+- Boards and schools share one tombstone block: name, slug,
+  description, city, address, phone, email, website. Slug is
+  lowercase-hyphen, unique (boards globally, schools within
+  their board), auto-derived from name when blank (derived
+  collisions get -2/-3; explicit collisions are a 409).
+  Pre-existing rows backfill at startup, idempotently, so a
+  hand-created board (OCDSB) gains `ocdsb` on first boot.
+- Contact validation is light and honest: email shape, phone
+  character set, website domain-or-http(s) with https://
+  prepended to bare domains (rendered as a link, so no
+  javascript: URLs ever store).

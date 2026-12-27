@@ -245,18 +245,157 @@ pub async fn claim_pending_scopes(pool: &crate::db::Pool, sub: &str, username: &
     }
 }
 
+
+/// Tombstone fields shared by boards and schools (2026-12-26):
+/// name + slug, description, city/address, phone, email,
+/// website. Slug: lowercase-hyphen, unique (boards globally,
+/// schools within their board), auto-derived from the name
+/// when left blank; an explicitly typed slug that collides is
+/// a 409, a derived one gets -2, -3, ... until free.
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').chars().take(64).collect::<String>();
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "unnamed".to_string() } else { out }
+}
+
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 64
+        && !slug.starts_with('-') && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn valid_email(email: &str) -> bool {
+    if email.is_empty() { return true; }
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
+    match email.split_once('@') {
+        Some((local, domain)) => !local.is_empty()
+            && domain.contains('.')
+            && !domain.starts_with('.') && !domain.ends_with('.'),
+        None => false,
+    }
+}
+
+/// Website: blank, http(s) URL, or a bare domain (stored with
+/// https:// prepended so links render correctly).
+fn normalize_website(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() { return Some(String::new()); }
+    if valid_classroom_url(url) { return Some(url.to_string()); }
+    let bare = format!("https://{url}");
+    if valid_classroom_url(&bare) { Some(bare) } else { None }
+}
+
+fn valid_phone(phone: &str) -> bool {
+    phone.len() <= 32 && phone.chars().all(|c|
+        c.is_ascii_digit() || matches!(c, '+' | '(' | ')' | '-' | '.' | ' ' | 'x' | 'X'))
+}
+
+#[derive(Deserialize, Default)]
+pub struct Tombstone {
+    #[serde(default)] slug: String,
+    #[serde(default)] description: String,
+    #[serde(default)] city: String,
+    #[serde(default)] address: String,
+    #[serde(default)] phone: String,
+    #[serde(default)] email: String,
+    #[serde(default)] website: String,
+}
+
+/// Validate + trim contact fields; returns normalized website.
+fn check_tombstone(t: &Tombstone) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    if !valid_email(t.email.trim()) {
+        return Err(err(StatusCode::BAD_REQUEST, "email does not look like an email address"));
+    }
+    if !valid_phone(t.phone.trim()) {
+        return Err(err(StatusCode::BAD_REQUEST, "phone has characters a phone number should not"));
+    }
+    normalize_website(&t.website)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "website must be a domain or http(s) URL"))
+}
+
+/// Resolve the slug to store. `taken` checks a candidate
+/// against other rows (excluding self on update).
+async fn resolve_slug<F, Fut>(name: &str, requested: &str, taken: F)
+    -> Result<String, (StatusCode, Json<serde_json::Value>)>
+where F: Fn(String) -> Fut, Fut: std::future::Future<Output = bool> {
+    let requested = requested.trim().to_lowercase();
+    if !requested.is_empty() {
+        if !valid_slug(&requested) {
+            return Err(err(StatusCode::BAD_REQUEST,
+                "slug must be lowercase letters, digits and single hyphens"));
+        }
+        if taken(requested.clone()).await {
+            return Err(err(StatusCode::CONFLICT, "that slug is already in use"));
+        }
+        return Ok(requested);
+    }
+    let base = slugify(name);
+    if !taken(base.clone()).await { return Ok(base); }
+    for n in 2..1000 {
+        let cand = format!("{}-{}", &base[..base.len().min(60)], n);
+        if !taken(cand.clone()).await { return Ok(cand); }
+    }
+    Err(err(StatusCode::CONFLICT, "could not derive a free slug from that name"))
+}
+
+async fn board_slug_taken(pool: &crate::db::Pool, slug: String, exclude: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM school_boards WHERE slug = $1 AND id <> $2")
+        .bind(slug).bind(exclude).fetch_one(pool).await.unwrap_or(0) > 0
+}
+async fn school_slug_taken(pool: &crate::db::Pool, board_id: i64, slug: String, exclude: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM schools WHERE board_id = $1 AND slug = $2 AND id <> $3")
+        .bind(board_id).bind(slug).bind(exclude).fetch_one(pool).await.unwrap_or(0) > 0
+}
+
+/// Backfill slugs for rows created before migration 010
+/// (OCDSB, Default School Board/School) — derived from name,
+/// deduped in id order. Idempotent: only blank slugs touched.
+async fn backfill_slugs(pool: &crate::db::Pool) {
+    let boards: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, name FROM school_boards WHERE slug = '' ORDER BY id")
+        .fetch_all(pool).await.unwrap_or_default();
+    for (id, name) in boards {
+        if let Ok(slug) = resolve_slug(&name, "", |c| board_slug_taken(pool, c, id)).await {
+            let _ = sqlx::query("UPDATE school_boards SET slug = $1 WHERE id = $2")
+                .bind(slug).bind(id).execute(pool).await;
+        }
+    }
+    let schools: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT id, board_id, name FROM schools WHERE slug = '' ORDER BY id")
+        .fetch_all(pool).await.unwrap_or_default();
+    for (id, board_id, name) in schools {
+        if let Ok(slug) = resolve_slug(&name, "",
+            |c| school_slug_taken(pool, board_id, c, id)).await {
+            let _ = sqlx::query("UPDATE schools SET slug = $1 WHERE id = $2")
+                .bind(slug).bind(id).execute(pool).await;
+        }
+    }
+}
+
 /// Idempotent default board/school so existing classrooms (R4A)
 /// adopt a home and the standalone demo teacher has a school.
 /// Seeded at startup like the school year, not in migration,
 /// so a wizard target schema stays empty.
 pub async fn ensure_default_taxonomy(pool: &crate::db::Pool, standalone: bool) {
+    backfill_slugs(pool).await;
     let board_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM school_boards ORDER BY id LIMIT 1")
         .fetch_optional(pool).await.ok().flatten();
     let board_id = match board_id {
         Some(id) => id,
         None => match sqlx::query_scalar::<_, i64>(
-            "INSERT INTO school_boards (name, created_at) VALUES ('Default School Board', $1) \
+            "INSERT INTO school_boards (name, slug, created_at) VALUES ('Default School Board', 'default-school-board', $1) \
              RETURNING id").bind(auth::now()).fetch_one(pool).await {
             Ok(id) => id,
             Err(_) => return,
@@ -268,8 +407,8 @@ pub async fn ensure_default_taxonomy(pool: &crate::db::Pool, standalone: bool) {
     let school_id = match school_id {
         Some(id) => id,
         None => match sqlx::query_scalar::<_, i64>(
-            "INSERT INTO schools (board_id, name, created_at) \
-             VALUES ($1, 'Default School', $2) RETURNING id")
+            "INSERT INTO schools (board_id, name, slug, created_at) \
+             VALUES ($1, 'Default School', 'default-school', $2) RETURNING id")
             .bind(board_id).bind(auth::now()).fetch_one(pool).await {
             Ok(id) => id,
             Err(_) => return,
@@ -309,7 +448,10 @@ pub async fn ensure_default_taxonomy(pool: &crate::db::Pool, standalone: bool) {
 }
 
 #[derive(Deserialize)]
-pub struct BoardBody { name: String }
+pub struct BoardBody {
+    name: String,
+    #[serde(flatten)] tomb: Tombstone,
+}
 
 pub async fn list_boards(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
@@ -335,15 +477,20 @@ pub async fn list_boards(State(st): State<AppState>,
     }
     visible.sort_unstable();
     visible.dedup();
-    let rows: Vec<(i64, String, i64)> = sqlx::query_as(
-        "SELECT b.id, b.name, CAST(COUNT(s.id) AS BIGINT) FROM school_boards b \
-         LEFT JOIN schools s ON s.board_id = b.id \
-         GROUP BY b.id, b.name ORDER BY b.name")
+    let rows: Vec<(i64, String, String, String, String, String, String, String, String, i64)> =
+        sqlx::query_as(
+        "SELECT b.id, b.name, b.slug, b.description, b.city, b.address, \
+         b.phone, b.email, b.website, CAST(COUNT(s.id) AS BIGINT) \
+         FROM school_boards b LEFT JOIN schools s ON s.board_id = b.id \
+         GROUP BY b.id, b.name, b.slug, b.description, b.city, b.address, \
+         b.phone, b.email, b.website ORDER BY b.name")
         .fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({ "boards": rows.into_iter()
         .filter(|r| visible.contains(&r.0))
-        .map(|r| serde_json::json!({ "id": r.0, "name": r.1,
-            "school_count": r.2, "can_admin": is_site(&u) || scope.contains(&r.0) }))
+        .map(|r| serde_json::json!({ "id": r.0, "name": r.1, "slug": r.2,
+            "description": r.3, "city": r.4, "address": r.5, "phone": r.6,
+            "email": r.7, "website": r.8,
+            "school_count": r.9, "can_admin": is_site(&u) || scope.contains(&r.0) }))
         .collect::<Vec<_>>() })))
 }
 
@@ -355,9 +502,17 @@ pub async fn create_board(State(st): State<AppState>,
     if b.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "board name is required"));
     }
+    let website = check_tombstone(&b.tomb)?;
+    let slug = resolve_slug(b.name.trim(), &b.tomb.slug,
+        |c| board_slug_taken(&st.pool, c, 0)).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO school_boards (name, created_at) VALUES ($1, $2) RETURNING id")
-        .bind(b.name.trim()).bind(auth::now())
+        "INSERT INTO school_boards (name, slug, description, city, address, \
+         phone, email, website, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id")
+        .bind(b.name.trim()).bind(slug).bind(b.tomb.description.trim())
+        .bind(b.tomb.city.trim()).bind(b.tomb.address.trim())
+        .bind(b.tomb.phone.trim()).bind(b.tomb.email.trim()).bind(website)
+        .bind(auth::now())
         .fetch_one(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -371,8 +526,16 @@ pub async fn update_board(State(st): State<AppState>,
     if b.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "board name is required"));
     }
-    sqlx::query("UPDATE school_boards SET name = $1 WHERE id = $2")
-        .bind(b.name.trim()).bind(id).execute(&st.pool).await.map_err(db_err)?;
+    let website = check_tombstone(&b.tomb)?;
+    let slug = resolve_slug(b.name.trim(), &b.tomb.slug,
+        |c| board_slug_taken(&st.pool, c, id)).await?;
+    sqlx::query("UPDATE school_boards SET name = $1, slug = $2, description = $3, \
+                 city = $4, address = $5, phone = $6, email = $7, website = $8 \
+                 WHERE id = $9")
+        .bind(b.name.trim()).bind(slug).bind(b.tomb.description.trim())
+        .bind(b.tomb.city.trim()).bind(b.tomb.address.trim())
+        .bind(b.tomb.phone.trim()).bind(b.tomb.email.trim()).bind(website)
+        .bind(id).execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -399,49 +562,58 @@ pub async fn delete_board(State(st): State<AppState>,
 pub struct SchoolBody {
     board_id: i64,
     name: String,
-    #[serde(default)] city: String,
-    #[serde(default)] address: String,
+    #[serde(flatten)] tomb: Tombstone,
 }
 
 pub async fn list_schools(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>) -> ApiResult {
     let admin = school_scope(&st.pool, &u).await;
     let member = teacher_school_ids(&st.pool, &u.sub).await;
-    let rows: Vec<(i64, i64, String, String, String, String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(i64, i64, String, String, String, String, String, String,
+                    String, String, i64, i64, String)> = sqlx::query_as(
         "SELECT s.id, s.board_id, s.name, s.city, s.address, b.name, \
+         s.slug, s.description, s.phone, s.email, \
          CAST((SELECT COUNT(*) FROM classrooms c WHERE c.school_id = s.id) AS BIGINT), \
-         CAST((SELECT COUNT(*) FROM teacher_schools ts WHERE ts.school_id = s.id) AS BIGINT) \
+         CAST((SELECT COUNT(*) FROM teacher_schools ts WHERE ts.school_id = s.id) AS BIGINT), \
+         s.website \
          FROM schools s JOIN school_boards b ON b.id = s.board_id ORDER BY b.name, s.name")
         .fetch_all(&st.pool).await.unwrap_or_default();
     Ok(Json(serde_json::json!({ "schools": rows.into_iter()
         .filter(|r| is_site(&u) || admin.contains(&r.0) || member.contains(&r.0))
         .map(|r| serde_json::json!({ "id": r.0, "board_id": r.1, "name": r.2,
             "city": r.3, "address": r.4, "board_name": r.5,
-            "classroom_count": r.6, "teacher_count": r.7,
+            "slug": r.6, "description": r.7, "phone": r.8, "email": r.9,
+            "website": r.12,
+            "classroom_count": r.10, "teacher_count": r.11,
             "can_admin": is_site(&u) || admin.contains(&r.0),
             "is_member": member.contains(&r.0) }))
         .collect::<Vec<_>>() })))
 }
 
-fn check_school_body(b: &SchoolBody) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+fn check_school_body(b: &SchoolBody) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
     if b.name.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "school name is required"));
     }
-    Ok(())
+    check_tombstone(&b.tomb)
 }
 
 pub async fn create_school(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Json(b): Json<SchoolBody>) -> ApiResult {
-    check_school_body(&b)?;
+    let website = check_school_body(&b)?;
     if !can_admin_board(&st, &u, b.board_id).await {
         return Err(err(StatusCode::FORBIDDEN,
             "you do not administer that school board"));
     }
+    let slug = resolve_slug(b.name.trim(), &b.tomb.slug,
+        |c| school_slug_taken(&st.pool, b.board_id, c, 0)).await?;
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO schools (board_id, name, city, address, created_at) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id")
-        .bind(b.board_id).bind(b.name.trim()).bind(b.city.trim())
-        .bind(b.address.trim()).bind(auth::now())
+        "INSERT INTO schools (board_id, name, city, address, slug, description, \
+         phone, email, website, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id")
+        .bind(b.board_id).bind(b.name.trim()).bind(b.tomb.city.trim())
+        .bind(b.tomb.address.trim()).bind(slug).bind(b.tomb.description.trim())
+        .bind(b.tomb.phone.trim()).bind(b.tomb.email.trim()).bind(website)
+        .bind(auth::now())
         .fetch_one(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true, "id": id })))
 }
@@ -449,7 +621,7 @@ pub async fn create_school(State(st): State<AppState>,
 pub async fn update_school(State(st): State<AppState>,
     Extension(u): Extension<CurrentUser>, Path(id): Path<i64>,
     Json(b): Json<SchoolBody>) -> ApiResult {
-    check_school_body(&b)?;
+    let website = check_school_body(&b)?;
     if !can_admin_school(&st, &u, id).await {
         return Err(err(StatusCode::NOT_FOUND, "school not found"));
     }
@@ -464,10 +636,15 @@ pub async fn update_school(State(st): State<AppState>,
         return Err(err(StatusCode::FORBIDDEN,
             "moving a school between boards needs admin rights on both boards"));
     }
-    sqlx::query("UPDATE schools SET board_id = $1, name = $2, city = $3, address = $4 \
-                 WHERE id = $5")
-        .bind(b.board_id).bind(b.name.trim()).bind(b.city.trim())
-        .bind(b.address.trim()).bind(id)
+    let slug = resolve_slug(b.name.trim(), &b.tomb.slug,
+        |c| school_slug_taken(&st.pool, b.board_id, c, id)).await?;
+    sqlx::query("UPDATE schools SET board_id = $1, name = $2, city = $3, address = $4, \
+                 slug = $5, description = $6, phone = $7, email = $8, website = $9 \
+                 WHERE id = $10")
+        .bind(b.board_id).bind(b.name.trim()).bind(b.tomb.city.trim())
+        .bind(b.tomb.address.trim()).bind(slug).bind(b.tomb.description.trim())
+        .bind(b.tomb.phone.trim()).bind(b.tomb.email.trim()).bind(website)
+        .bind(id)
         .execute(&st.pool).await.map_err(db_err)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -2028,5 +2205,78 @@ mod tests {
         apply_invite(&pool, "teacher", None, None, Some(school_b), "sub-new-teacher")
             .await.unwrap();
         assert_eq!(teacher_school_ids(&pool, "sub-new-teacher").await, vec![school_b]);
+    }
+
+    #[test]
+    fn slug_derivation_and_validation() {
+        assert_eq!(slugify("OCDSB"), "ocdsb");
+        assert_eq!(slugify("Ottawa-Carleton District School Board"),
+            "ottawa-carleton-district-school-board");
+        assert_eq!(slugify("  St. Mary's  School!! "), "st-mary-s-school");
+        assert_eq!(slugify("!!!"), "unnamed");
+        assert!(valid_slug("ocdsb"));
+        assert!(valid_slug("st-marys-2"));
+        assert!(!valid_slug("OCDSB"));
+        assert!(!valid_slug("-ocdsb"));
+        assert!(!valid_slug("ocdsb-"));
+        assert!(!valid_slug("oc--dsb"));
+        assert!(!valid_slug("oc dsb"));
+        assert!(!valid_slug(""));
+        assert!(valid_email(""));
+        assert!(valid_email("office@ocdsb.ca"));
+        assert!(!valid_email("office@ocdsb"));
+        assert!(!valid_email("office ocdsb.ca"));
+        assert_eq!(normalize_website("ocdsb.ca").unwrap(), "https://ocdsb.ca");
+        assert_eq!(normalize_website("https://ocdsb.ca/x").unwrap(), "https://ocdsb.ca/x");
+        assert!(normalize_website("javascript:alert(1)").is_none());
+        assert!(valid_phone("(613) 555-0100 x42"));
+        assert!(!valid_phone("call me maybe"));
+    }
+
+    #[tokio::test]
+    async fn slug_uniqueness_and_backfill() {
+        let pool = test_pool().await;
+        // Pre-010 style rows: no slug (OCDSB + a same-name twin).
+        for name in ["OCDSB", "OCDSB", "Default School Board"] {
+            sqlx::query("INSERT INTO school_boards (name, created_at) VALUES ($1, 1)")
+                .bind(name).execute(&pool).await.unwrap();
+        }
+        backfill_slugs(&pool).await;
+        let slugs: Vec<String> = sqlx::query_scalar(
+            "SELECT slug FROM school_boards ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(slugs, vec!["ocdsb", "ocdsb-2", "default-school-board"]);
+        // Idempotent second run.
+        backfill_slugs(&pool).await;
+        let again: Vec<String> = sqlx::query_scalar(
+            "SELECT slug FROM school_boards ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(again, slugs);
+        // Explicit collision is a conflict; derived dedupes.
+        let err = resolve_slug("Other", "ocdsb",
+            |c| board_slug_taken(&pool, c, 0)).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(resolve_slug("OCDSB", "",
+            |c| board_slug_taken(&pool, c, 0)).await.unwrap(), "ocdsb-3");
+        // Bad explicit slug refused.
+        assert!(resolve_slug("X", "Bad Slug!",
+            |c| board_slug_taken(&pool, c, 0)).await.is_err());
+        // School slugs unique within board, free across boards.
+        let board2: i64 = sqlx::query_scalar(
+            "SELECT id FROM school_boards ORDER BY id DESC LIMIT 1")
+            .fetch_one(&pool).await.unwrap();
+        let board1: i64 = sqlx::query_scalar(
+            "SELECT id FROM school_boards ORDER BY id LIMIT 1")
+            .fetch_one(&pool).await.unwrap();
+        for b in [board1, board2] {
+            sqlx::query("INSERT INTO schools (board_id, name, created_at) \
+                         VALUES ($1, 'Riverside PS', 1)")
+                .bind(b).execute(&pool).await.unwrap();
+        }
+        backfill_slugs(&pool).await;
+        let s: Vec<String> = sqlx::query_scalar(
+            "SELECT slug FROM schools ORDER BY board_id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(s, vec!["riverside-ps", "riverside-ps"]);
     }
 }
