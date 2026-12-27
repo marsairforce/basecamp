@@ -340,3 +340,23 @@ vBulletin-style forum (not PHP). Both absorbed into Basecamp as
   level, or solid for review) in a big-row table
   Skill | Subject | State | Best | Start, sortable, subject/
   state/search filters, Show more reveals everything.
+
+## Backpack hiking + jars (2026-12-26)
+
+- "Just work at something for half an hour": child packs sets
+  (assigned/plan/frontier defaults; parent configures subjects
+  via plan subjects and max weighted minutes in Daily goals,
+  0 = off), enters the path, mixed questions across packed
+  skills in any order. Trail progress is weighted frontier
+  minutes earned by answering (1.5/item, solid repeats 30%) —
+  idle clock time earns nothing, so no clock-watching and no
+  sit-in-the-app-and-succeed (the Kindle earn-first failure).
+- Each skill has a jar: a set of 10 partially filled
+  (`set_jars`, migration 017). Partial progress persists across
+  hikes/days; almost-done jars surface on student home as
+  low-hanging fruit ("7/10 · 3 to go!" + Finish it). Filling a
+  jar runs the exact normal set-completion semantics
+  (`complete_set_inner`): mastery, improvement-only coins,
+  credit, badge, ledger/recommendation linkage. A normal set
+  is a jar filled in one sitting and consumes any open jar.
+  Coins only on jar completion, never per question.

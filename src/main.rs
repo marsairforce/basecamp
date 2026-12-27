@@ -12,6 +12,7 @@
 //! a database.
 
 mod auth;
+mod backpack;
 mod chat;
 mod backend;
 mod db;
@@ -68,7 +69,7 @@ fn verify_pin(pin: &str, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn load_skills(pool: &Pool) -> Result<Vec<Skill>, sqlx::Error> {
+pub(crate) async fn load_skills(pool: &Pool) -> Result<Vec<Skill>, sqlx::Error> {
     let rows: Vec<(String, String, String, String, i64, String, String, String, String, String)> =
         sqlx::query_as(
             "SELECT slug, name, subject, strand, grade, expectation, template, \
@@ -84,12 +85,12 @@ async fn load_skills(pool: &Pool) -> Result<Vec<Skill>, sqlx::Error> {
     }).collect())
 }
 
-async fn load_words(pool: &Pool) -> Vec<(String, i64, String, String)> {
+pub(crate) async fn load_words(pool: &Pool) -> Vec<(String, i64, String, String)> {
     sqlx::query_as("SELECT word, level, kind, hint FROM words WHERE deleted = 0")
         .fetch_all(pool).await.unwrap_or_default()
 }
 
-fn skill_json(s: &Skill, for_student: bool) -> serde_json::Value {
+pub(crate) fn skill_json(s: &Skill, for_student: bool) -> serde_json::Value {
     // Students never see nominal grade or expectation codes.
     if for_student {
         serde_json::json!({
@@ -493,6 +494,7 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
                     best_rows.iter().find(|(slug, _)| slug == &s.slug).map(|(_, b)| *b));
                 v
         }).collect::<Vec<_>>(),
+        "backpack": backpack::home_payload(&st, student_id, &skills, &plan, &recommended).await,
         "arena_runs": arena_runs(&st.pool, student_id).await,
         "subjects": subjects.iter()
             .filter(|x| x["skill_count"].as_i64().unwrap_or(0) > 0)
@@ -521,28 +523,28 @@ async fn student_home(State(st): State<AppState>, Extension(user): Extension<Cur
 }
 
 #[derive(Deserialize)]
-struct CompleteSet {
-    skill: String,
-    results: Vec<ItemResult>,
+pub(crate) struct CompleteSet {
+    pub(crate) skill: String,
+    pub(crate) results: Vec<ItemResult>,
     /// How the student got here: plan | self | teacher | parent.
     /// Absent (old client) = self, unless a pending assignment for
     /// this skill is fulfilled by the set (see below).
-    source: Option<String>,
-    recommendation_id: Option<i64>,
+    pub(crate) source: Option<String>,
+    pub(crate) recommendation_id: Option<i64>,
 }
 #[derive(Deserialize)]
-struct ItemResult {
-    first_try_correct: bool,
-    final_correct: bool,
-    hints: i64,
-    ms: i64,
-    misconception: String,
+pub(crate) struct ItemResult {
+    pub(crate) first_try_correct: bool,
+    pub(crate) final_correct: bool,
+    pub(crate) hints: i64,
+    pub(crate) ms: i64,
+    pub(crate) misconception: String,
     /// Typing items only: words per minute + keystroke accuracy
     /// (0..1) for this item; absent/0 for everything else.
     #[serde(default)]
-    wpm: f64,
+    pub(crate) wpm: f64,
     #[serde(default)]
-    typing_accuracy: f64,
+    pub(crate) typing_accuracy: f64,
 }
 
 async fn set_complete(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
@@ -550,6 +552,16 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
 {
     let student_id = user.profile_id
         .ok_or_else(|| err(StatusCode::FORBIDDEN, "no student profile"))?;
+    Ok(Json(complete_set_inner(&st, student_id, body).await?))
+}
+
+/// Shared set-completion semantics: a normal set and a filled
+/// backpack jar are the same thing (jar of 10), so mastery,
+/// coins (improvement-only), credit, badges and ledger linkage
+/// all live here exactly once.
+pub(crate) async fn complete_set_inner(st: &AppState, student_id: i64,
+    body: CompleteSet) -> Result<serde_json::Value, (StatusCode, Json<serde_json::Value>)>
+{
     let skills = load_skills(&st.pool).await.map_err(db_err)?;
     let skill = skills.iter().find(|s| s.slug == body.skill)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such skill"))?;
@@ -752,7 +764,13 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
             .and_then(|p| skills.iter().find(|s| &s.slug == p))
             .map(|s| skill_json(s, true))
     } else { None };
-    Ok(Json(serde_json::json!({
+    // A completed set consumes any open jar for the skill:
+    // the jar was this set, partially filled.
+    let _ = sqlx::query(
+        "UPDATE set_jars SET status = 'complete', completed_set_id = $1, updated_at = $2 \
+         WHERE student_id = $3 AND skill = $4 AND status = 'open'",
+    ).bind(set_id).bind(t).bind(student_id).bind(&skill.slug).execute(&st.pool).await;
+    Ok(serde_json::json!({
         "accuracy": accuracy,
         "state": new_state,
         "coins_earned": coins_earned,
@@ -766,7 +784,7 @@ async fn set_complete(State(st): State<AppState>, Extension(user): Extension<Cur
         "typing_wpm": typing_wpm,
         "typing_accuracy": typing_accuracy,
         "best_wpm": best_wpm,
-    })))
+    }))
 }
 
 async fn student_store(State(st): State<AppState>, Extension(user): Extension<CurrentUser>) -> ApiResult {
@@ -1298,6 +1316,7 @@ async fn analytics(st: &AppState, student_id: i64) -> serde_json::Value {
         "sets_completed": sets,
         "credit_minutes_total": minutes,
         "solid_count": mastery.values().filter(|m| *m == "solid").count(),
+        "backpack_jars": backpack::jars_payload(&st, student_id).await,
         "arena_runs": arena_runs(&st.pool, student_id).await,
         "best_wpm": best_wpms.iter().map(|(skill, wpm)|
             (skill.clone(), serde_json::json!(wpm)))
@@ -1337,6 +1356,9 @@ struct GoalsReq {
     /// Parent-chosen plan subjects: slug -> minutes. When
     /// present it replaces the plan subject set (0 = drop).
     #[serde(default)] subjects: Option<HashMap<String, i64>>,
+    /// Parent-set backpack hiking time goal (weighted minutes);
+    /// student may choose up to this. 0 disables backpack.
+    #[serde(default)] backpack_minutes: Option<i64>,
 }
 
 async fn parent_goals(State(st): State<AppState>, Extension(user): Extension<CurrentUser>,
@@ -1344,14 +1366,30 @@ async fn parent_goals(State(st): State<AppState>, Extension(user): Extension<Cur
 {
     check_linked(&st, &user, body.student_id, "parent_links", "parent_sub").await?;
     sqlx::query(
-        "INSERT INTO goals (student_id, minutes_math, minutes_language, days_per_week) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT(student_id) DO UPDATE SET \
+        "INSERT INTO goals (student_id, minutes_math, minutes_language, days_per_week, backpack_minutes) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT(student_id) DO UPDATE SET \
          minutes_math = excluded.minutes_math, \
          minutes_language = excluded.minutes_language, \
-         days_per_week = excluded.days_per_week",
+         days_per_week = excluded.days_per_week, \
+         backpack_minutes = excluded.backpack_minutes",
     ).bind(body.student_id).bind(body.minutes_math.clamp(0, 120))
     .bind(body.minutes_language.clamp(0, 120)).bind(body.days_per_week.clamp(1, 7))
+    .bind(body.backpack_minutes.unwrap_or(30).clamp(0, 120))
     .execute(&st.pool).await.map_err(db_err)?;
+    if let Some(subjects) = &body.subjects {
+        // Plan/backpack subjects are parent-chosen; 0 drops.
+        let _ = sqlx::query("DELETE FROM goal_subjects WHERE student_id = $1")
+            .bind(body.student_id).execute(&st.pool).await;
+        for (subject, minutes) in subjects {
+            if *minutes > 0 {
+                let _ = sqlx::query(
+                    "INSERT INTO goal_subjects (student_id, subject, minutes) VALUES ($1, $2, $3) \
+                     ON CONFLICT(student_id, subject) DO UPDATE SET minutes = excluded.minutes",
+                ).bind(body.student_id).bind(subject).bind((*minutes).clamp(0, 120))
+                .execute(&st.pool).await;
+            }
+        }
+    }
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -2827,6 +2865,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/set/complete", post(set_complete))
         .route("/api/student/store", get(student_store))
         .route("/api/student/redeem", post(student_redeem))
+        .route("/api/student/backpack/start", post(backpack::start))
+        .route("/api/student/backpack/answer", post(backpack::answer))
+        .route("/api/student/backpack/end", post(backpack::end))
         .route("/api/student/arena", get(arena_history))
         .route("/api/student/arena/start", post(arena_start))
         .route("/api/student/arena/answer", post(arena_answer))

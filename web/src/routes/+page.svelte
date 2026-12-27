@@ -223,6 +223,42 @@
 	let pickShowMore = $state(false);
 	let pickSort = $state('frontier');
 	let pickSortDir = $state(1);
+	// Backpack hiking: pack sets, mixed questions, jars persist.
+	let packSkills = $state<string[]>([]);
+	let packMinutes = $state(30);
+	let backpackResult = $state<any>(null);
+	let jarNotice = $state('');
+	function togglePack(slug: string) {
+		packSkills = packSkills.includes(slug)
+			? packSkills.filter((x) => x !== slug) : [...packSkills, slug];
+	}
+	async function startBackpack(skills?: string[]) {
+		await guard(async () => {
+			const data = await post('/api/student/backpack/start', {
+				skills: skills ?? packSkills, minutes: packMinutes });
+			playing = { backpack: true, sessionId: data.session_id,
+				goalMinutes: data.goal_minutes, weighted: data.weighted_minutes,
+				answered: data.answered, jars: data.jars,
+				skill: data.next.skill, items: [data.next.item], jar: data.next.jar };
+			idx = 0; results = []; feedback = null; tries = 0; jarNotice = '';
+			entry = ''; matchPairs = {}; matchSel = null; pinPos = null; wordHidden = false;
+			resetTyping(data.next.item);
+			itemStart = Date.now();
+			if (data.next.item?.kind === 'number-line') {
+				lineValue = Math.round((data.next.item.line_min + data.next.item.line_max) / 2);
+			}
+			view = 'player';
+		});
+	}
+	async function endBackpack() {
+		if (!playing?.backpack) return;
+		await guard(async () => {
+			backpackResult = await post('/api/student/backpack/end',
+				{ session_id: playing.sessionId });
+			playing = null;
+			view = 'backpack-result';
+		});
+	}
 	function pickRows() {
 		let rows = (home?.pick_anything ?? []).filter((r: any) =>
 			(pickShowMore || r.appropriate)
@@ -269,7 +305,7 @@
 	let parentData = $state<any>(null);
 	let teacherData = $state<any>(null);
 	let selectedChild = $state<number>(0);
-	let goalsForm = $state({ minutes_math: 15, minutes_language: 15, days_per_week: 5 });
+	let goalsForm = $state({ minutes_math: 15, minutes_language: 15, days_per_week: 5, backpack_minutes: 30 });
 	let goalSubjects = $state<Record<string, number>>({ mathematics: 15, language: 15 });
 	let subjectRecords = $state<any[]>([]);
 	let rewards = $state<any[]>([]);
@@ -798,6 +834,36 @@
 	}
 
 	async function nextItem() {
+		if (playing?.backpack) {
+			const last = results[results.length - 1];
+			await guard(async () => {
+				const data = await post('/api/student/backpack/answer', {
+					session_id: playing.sessionId, skill: playing.skill.slug,
+					result: last });
+				jarNotice = data.completed_jar
+					? `🫙 Jar complete: ${data.completed_jar.name}!` +
+						(data.completed_jar.coins_earned ? ` +${data.completed_jar.coins_earned} capers 🪙` : '')
+					: '';
+				feedback = null; tries = 0; entry = ''; matchPairs = {};
+				matchSel = null; pinPos = null; wordHidden = false;
+				if (data.goal_reached || !data.next) {
+					backpackResult = data;
+					playing = null;
+					view = 'backpack-result';
+					return;
+				}
+				playing = { ...playing, weighted: data.weighted_minutes,
+					answered: data.answered, jars: data.jars,
+					skill: data.next.skill, items: [data.next.item], jar: data.next.jar };
+				idx = 0;
+				resetTyping(data.next.item);
+				itemStart = Date.now();
+				if (data.next.item?.kind === 'number-line') {
+					lineValue = Math.round((data.next.item.line_min + data.next.item.line_max) / 2);
+				}
+			});
+			return;
+		}
 		if (playing?.arena) {
 			const graded = playing.next;
 			feedback = null; tries = 0; entry = ''; matchPairs = {}; matchSel = null; pinPos = null;
@@ -861,6 +927,8 @@
 
 	function cancelSet() {
 		// Cancel any time, like the original Math Capers menu button.
+		// Backpack jars keep their partial progress either way.
+		if (playing?.backpack) { endBackpack(); return; }
 		playing = null;
 		if (auth.me?.user && hasRole('student')) loadStudent();
 		else view = 'home';
@@ -878,6 +946,8 @@
 	async function loadStudent() {
 		await guard(async () => {
 			home = await api('/api/student/home');
+			packSkills = home.backpack?.default_pack ?? [];
+			packMinutes = home.backpack?.goal_minutes ?? 30;
 			view = 'student';
 		});
 	}
@@ -2597,11 +2667,22 @@
 {:else if view === 'player' && playing && item}
 	<div class="panel player">
 		<div class="row" style="justify-content:space-between">
-			<strong>{playing.skill.name}</strong>
-			<span class="muted">{playing.arena ? `${(playing.asked ?? 0) + 1} of ${playing.total}` : `${idx + 1} of ${playing.items.length}`}</span>
-			<button onclick={cancelSet}>✕ Cancel</button>
+			<strong>{playing.backpack ? '🎒 ' : ''}{playing.skill.name}</strong>
+			<span class="muted">{playing.backpack
+				? `🥾 ${Math.round(playing.weighted)} of ${playing.goalMinutes} trail minutes · jar ${playing.jar.answered}/${playing.jar.target}`
+				: playing.arena ? `${(playing.asked ?? 0) + 1} of ${playing.total}` : `${idx + 1} of ${playing.items.length}`}</span>
+			<button onclick={cancelSet}>{playing.backpack ? '🏕️ End hike' : '✕ Cancel'}</button>
 		</div>
-		<div class="progress"><div style="width:{playing.arena ? ((playing.asked ?? 0) / playing.total) * 100 : (idx / playing.items.length) * 100}%"></div></div>
+		<div class="progress"><div style="width:{playing.backpack ? Math.min(100, (playing.weighted / playing.goalMinutes) * 100) : playing.arena ? ((playing.asked ?? 0) / playing.total) * 100 : (idx / playing.items.length) * 100}%"></div></div>
+		{#if playing.backpack}
+			<div class="row">
+				{#each playing.jars ?? [] as j}
+					<span class="chip" class:solid={j.almost}>🫙 {j.name} {j.answered}/{j.target}{j.to_go ? ` · ${j.to_go} to go!` : ''}</span>
+				{/each}
+			</div>
+			{#if jarNotice}<p class="coins">{jarNotice}</p>{/if}
+			<p class="muted small">Trail minutes grow when you answer — sitting still earns nothing, so no clock-watching. End the hike any time; jars keep their progress.</p>
+		{/if}
 
 		<p class="prompt" class:mono={item.prompt.includes('─')}>{item.prompt}</p>
 		{@render figureSvg(item.figure ?? '')}
@@ -2836,7 +2917,7 @@
 				<p>{feedback.explanation}</p>
 				{#if feedback.done}
 					<button class="primary big" onclick={nextItem}>
-						{playing.arena ? (feedback.done && playing.next?.done ? 'See my trail 🧭' : 'Next ▶') : idx + 1 < playing.items.length ? 'Next ▶' : 'Finish 🏁'}
+						{playing.backpack ? 'Next on the trail ▶' : playing.arena ? (feedback.done && playing.next?.done ? 'See my trail 🧭' : 'Next ▶') : idx + 1 < playing.items.length ? 'Next ▶' : 'Finish 🏁'}
 					</button>
 				{:else}
 					<p class="muted">Have another try.</p>
@@ -2886,6 +2967,27 @@
 
 {:else if view === 'chat' && chatRoom}
 	<PracticeChat room={chatRoom} onclose={closeChat} />
+
+{:else if view === 'backpack-result' && backpackResult}
+	<div class="panel" style="text-align:center">
+		<h1>{backpackResult.goal_reached ? '🥾 Trail goal reached!' : '🏕️ Back at basecamp'}</h1>
+		<p>{Math.round(backpackResult.weighted_minutes)} of {backpackResult.goal_minutes}
+			trail minutes · {backpackResult.answered} questions answered.</p>
+		{#if backpackResult.completed_jar}
+			<p class="coins">🫙 Jar complete: {backpackResult.completed_jar.name}
+				{#if backpackResult.completed_jar.coins_earned}+{backpackResult.completed_jar.coins_earned} capers 🪙{/if}</p>
+		{/if}
+		{#if backpackResult.jars?.length}
+			<h2>Your jars 🫙</h2>
+			<div class="row" style="justify-content:center">
+				{#each backpackResult.jars as j}
+					<span class="chip" class:solid={j.almost}>{j.name} {j.answered}/{j.target} · {j.to_go} to go!</span>
+				{/each}
+			</div>
+			<p class="muted">Jars keep their progress — finish one any time to earn its capers.</p>
+		{/if}
+		<p><button class="primary big" onclick={loadStudent}>Back to basecamp</button></p>
+	</div>
 
 {:else if view === 'arena-result' && arenaResult}
 	<div class="panel" style="text-align:center">
@@ -2949,6 +3051,50 @@
 		<div class="row">
 			{#each home.badges as b}<span class="chip solid">🏅 {b.name}</span>{/each}
 		</div>
+	{/if}
+	{#if home.backpack?.enabled}
+	<div class="panel">
+		<h2>🎒 Backpack hiking</h2>
+		<p class="muted">Pack some sets, enter the path, and work for a time
+			goal. Questions mix from everything in your backpack. Each set
+			is a jar of 10 — stop any time and the jar keeps its progress.</p>
+		{#if home.backpack.jars?.length}
+			<h3>Your jars 🫙</h3>
+			<div class="row">
+				{#each home.backpack.jars as j}
+					<span class="chip" class:solid={j.almost}>
+						{j.name} {j.answered}/{j.target}
+						{#if j.almost}<strong>· {j.to_go} to go!</strong>
+							<button class="primary" onclick={() => startBackpack([j.skill])}>Finish it ▶</button>
+						{/if}
+					</span>
+				{/each}
+			</div>
+		{/if}
+		<h3>Pack your backpack</h3>
+		<div class="row">
+			{#each (home.pick_anything ?? []).filter((s: any) => s.appropriate && (home.backpack.subjects ?? []).includes(s.subject)) as s}
+				<label class="chip" class:solid={packSkills.includes(s.slug)}>
+					<input type="checkbox" checked={packSkills.includes(s.slug)}
+						onchange={() => togglePack(s.slug)} style="width:auto" />
+					{s.name}
+				</label>
+			{/each}
+		</div>
+		<div class="row">
+			<label>Hike for
+				<select bind:value={packMinutes}>
+					{#each [5, 10, 15, 20, 30, 45, 60].filter((m) => m <= home.backpack.goal_minutes) as m}
+						<option value={m}>{m} trail minutes</option>
+					{/each}
+				</select>
+			</label>
+			<button class="primary big" disabled={!packSkills.length}
+				onclick={() => startBackpack()}>🥾 Enter the path</button>
+		</div>
+		<p class="muted small">Trail minutes are weighted work, not clock time —
+			answering moves you along, idling doesn't.</p>
+	</div>
 	{/if}
 	<div class="panel">
 		<h2>🧭 Trail Check</h2>
@@ -3200,6 +3346,10 @@
 								Number(e.currentTarget.value) || 0)} /></label>
 				{/each}
 				<label>Days/week <input type="number" bind:value={goalsForm.days_per_week} /></label>
+				<label>🎒 Backpack hiking goal (weighted trail minutes; 0 = off)
+					<input type="number" min="0" max="120" bind:value={goalsForm.backpack_minutes} /></label>
+				<p class="muted small">Backpack subjects follow the plan subjects above.
+					Your child packs sets within them and chooses up to this many minutes.</p>
 				<p><button class="primary" onclick={saveGoals}>Save goals</button></p>
 				<h3>Recommend a set</h3>
 				{@render assignPicker(child, 'parent')}
